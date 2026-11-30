@@ -1,4 +1,4 @@
-# Terminus
+![Terminus](https://raw.githubusercontent.com/crenshawdev/foundation/main/assets/terminus/terminus-banner.png)
 
 [![Test](https://github.com/crenshawdev/terminus/actions/workflows/test.yml/badge.svg)](https://github.com/crenshawdev/terminus/actions/workflows/test.yml)
 [![Latest release](https://img.shields.io/github/v/release/crenshawdev/terminus?label=release)](https://github.com/crenshawdev/terminus/releases/latest)
