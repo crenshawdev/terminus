@@ -808,6 +808,76 @@ fn a_reindex_writes_the_summary_again_from_the_rebuilt_rows() {
     assert_ne!(bench.row(&replaced), replaced_before, "the stream change reached no row");
 }
 
+/// Every column of one session's `session_meta` row.
+fn meta_row(conn: &Connection, key: &str) -> Vec<rusqlite::types::Value> {
+    let mut statement = conn
+        .prepare("SELECT * FROM session_meta WHERE session_key = ?1")
+        .unwrap();
+    let width = statement.column_count();
+    statement
+        .query_row([key], |r| (0..width).map(|i| r.get(i)).collect())
+        .unwrap()
+}
+
+/// `reindex` never touches `session_meta`, so a session stored under a mixed
+/// pair (a repository key with a worktree key from a later `cwd`, which ingest no
+/// longer writes) comes out of a rebuild exactly as it went in, and the summary
+/// is rebuilt to follow that pair. Nothing corrects it (#155).
+#[test]
+fn a_reindex_leaves_a_mixed_pair_as_it_found_it() {
+    let bench = bench();
+    let key = bench.key_ending("session-basic.jsonl");
+    let conn = bench.conn();
+    let stored = meta_row(&conn, &key);
+    let cwd: Option<String> = conn
+        .query_row(
+            "SELECT cwd FROM session_meta WHERE session_key = ?1",
+            [&key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cwd = cwd.expect("the premise: the session has a cwd");
+    let planted = format!("{cwd}/.claude/worktrees/wt");
+    conn.execute(
+        "UPDATE session_meta SET project_pre_worktree = ?2 WHERE session_key = ?1",
+        rusqlite::params![key, planted],
+    )
+    .unwrap();
+    let mixed = meta_row(&conn, &key);
+    assert_ne!(
+        mixed, stored,
+        "the premise: the planted pair is not ingest's"
+    );
+    let turns = turn_ids(&conn, &key);
+    assert!(!turns.is_empty(), "the premise: the session has turns");
+    drop(conn);
+
+    bench.drop_derived();
+    let rebuilt = bench.reindex();
+
+    assert!(rebuilt.turns > 0);
+    assert_eq!(
+        turn_ids(&bench.conn(), &key),
+        turns,
+        "the session was not rebuilt"
+    );
+    assert_eq!(
+        meta_row(&bench.conn(), &key),
+        mixed,
+        "reindex moved the pair"
+    );
+    bench.checked("a reindex over a mixed pair");
+    let carried: i64 = bench
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM project_summary WHERE project_pre_worktree = ?1",
+            [&planted],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(carried, 1, "the summary does not follow the mixed pair");
+}
+
 /// The same on the preserving path, where an evicted session is carried across
 /// with the summary it had.
 #[test]
