@@ -11,9 +11,6 @@
 # the link moves would leave the new version linked, never run terminus install, and exit 0.
 set -eu
 
-LC_ALL=C
-export LC_ALL
-
 # The same text as MARKER in crates/terminus/src/cmd/install/binary.rs; a test ties the two.
 marker='terminus-stable-binary:8f3d1a6c-72b4-4e59-9c0d-5a1e7b34f082'
 
@@ -25,10 +22,10 @@ fail() {
     exit 1
 }
 
-# The bytes come from od as numbers. dash takes its locale once at startup, so
-# under a UTF-8 locale the LC_ALL=C above never reaches its own patterns.
+# The bytes come from od as numbers.
+# LC_ALL=C goes on each command, not the shell: dash 0.5.13 would then change the bytes of HOME (#154).
 valid_utf8() (
-    bytes=$(printf '%s' "$1" | od -An -v -tu1) || return 1
+    bytes=$(printf '%s' "$1" | LC_ALL=C od -An -v -tu1) || return 1
     need=0 low=128 high=191
     for byte in $bytes; do
         if [ "$need" -gt 0 ]; then
@@ -78,9 +75,9 @@ valid_version() (
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sum=$(sha256sum) || fail 'cannot compute SHA-256'
+        sum=$(LC_ALL=C sha256sum) || fail 'cannot compute SHA-256'
     else
-        sum=$(shasum -a 256) || fail 'cannot compute SHA-256 with shasum -a 256'
+        sum=$(LC_ALL=C shasum -a 256) || fail 'cannot compute SHA-256 with shasum -a 256'
     fi
     printf '%s\n' "${sum%% *}"
 }
@@ -118,7 +115,7 @@ verify_download() {
 }
 
 in_versions_folder() {
-    target=$(readlink "$stable") || fail "$stable: cannot read symbolic link"
+    target=$(LC_ALL=C readlink "$stable") || fail "$stable: cannot read symbolic link"
     rest=${target#"$versions/"}
     folder=${rest%%/*}
     file=${rest#*/}
@@ -137,7 +134,7 @@ check_stable_path() {
     elif [ -L "$stable" ] && [ ! -e "$stable" ]; then
         fail "$stable: symbolic link to nothing, outside $versions/ ($target)"
     elif [ -f "$stable" ]; then
-        grep -q -F -e "$marker" "$stable" ||
+        LC_ALL=C grep -q -F -e "$marker" "$stable" ||
             fail "$stable: a file that is not a terminus build is there"
     elif [ -e "$stable" ] || [ -L "$stable" ]; then
         fail "$stable: an entry other than a file or a symbolic link is there"
@@ -145,11 +142,11 @@ check_stable_path() {
 }
 
 stage() {
-    mkdir -p "$versions/$version"
-    staging_temporary=$(mktemp "$versions/$version/.terminus.XXXXXXXXXX")
-    chmod 755 "$scratch/terminus"
-    mv "$scratch/terminus" "$staging_temporary"
-    mv -f "$staging_temporary" "$staged"
+    LC_ALL=C mkdir -p "$versions/$version"
+    staging_temporary=$(LC_ALL=C mktemp "$versions/$version/.terminus.XXXXXXXXXX")
+    LC_ALL=C chmod 755 "$scratch/terminus"
+    LC_ALL=C mv "$scratch/terminus" "$staging_temporary"
+    LC_ALL=C mv -f "$staging_temporary" "$staged"
     staging_temporary=
 }
 
@@ -194,12 +191,12 @@ stage() {
     stable=$stable_folder/terminus
     check_stable_path
 
-    case $(uname -s) in
+    case $(LC_ALL=C uname -s) in
         Linux) os=linux ;;
         Darwin) os=macos ;;
         *) fail 'unsupported operating system; Linux or Darwin is required' ;;
     esac
-    case $(uname -m) in
+    case $(LC_ALL=C uname -m) in
         x86_64) arch=x86_64 ;;
         aarch64 | arm64) arch=aarch64 ;;
         *) fail 'unsupported architecture; x86_64 or aarch64 is required' ;;
@@ -207,29 +204,29 @@ stage() {
     command -v ssh-keygen >/dev/null 2>&1 ||
         fail 'ssh-keygen is needed to verify the release signature; install openssh-client (Debian, Ubuntu), openssh-clients (Fedora) or openssh (Arch)'
 
-    scratch=$(mktemp -d)
+    scratch=$(LC_ALL=C mktemp -d)
     staging_temporary=
     link_temporary=
     cleanup() {
-        [ -z "$staging_temporary" ] || rm -f "$staging_temporary"
-        [ -z "$link_temporary" ] || rm -f "$link_temporary"
-        rm -rf "$scratch"
+        [ -z "$staging_temporary" ] || LC_ALL=C rm -f "$staging_temporary"
+        [ -z "$link_temporary" ] || LC_ALL=C rm -f "$link_temporary"
+        LC_ALL=C rm -rf "$scratch"
     }
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
 
-    curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch.manifest" -o "$scratch/manifest" ||
+    LC_ALL=C curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch.manifest" -o "$scratch/manifest" ||
         fail "manifest download failed: $source/terminus-$os-$arch.manifest"
-    curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch.manifest.sig" -o "$scratch/manifest.sig" ||
+    LC_ALL=C curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch.manifest.sig" -o "$scratch/manifest.sig" ||
         fail "signature download failed: $source/terminus-$os-$arch.manifest.sig"
 
     # ssh-keygen reads the signed text only from stdin, and its own output is dropped.
     printf 'crenshawdev-release %s\n' "$release_key" > "$scratch/allowed_signers"
-    ssh-keygen -Y verify -f "$scratch/allowed_signers" -I crenshawdev-release -n terminus-release \
+    LC_ALL=C ssh-keygen -Y verify -f "$scratch/allowed_signers" -I crenshawdev-release -n terminus-release \
         -s "$scratch/manifest.sig" < "$scratch/manifest" > /dev/null 2>&1 ||
         fail 'the manifest does not verify against the pinned crenshawdev release key'
 
-    curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch" -o "$scratch/terminus" ||
+    LC_ALL=C curl -q --proto '=https' --tlsv1.2 -fsSL "$source/terminus-$os-$arch" -o "$scratch/terminus" ||
         fail "binary download failed: $source/terminus-$os-$arch"
 
     read_manifest "$scratch/manifest"
@@ -255,14 +252,14 @@ stage() {
         stage
     fi
 
-    mkdir -p "$stable_folder"
+    LC_ALL=C mkdir -p "$stable_folder"
     temporary=$stable_folder/.${scratch##*/}
-    ln -s "$staged" "$temporary"
-    [ -L "$temporary" ] && [ "$(readlink "$temporary")" = "$staged" ] ||
+    LC_ALL=C ln -s "$staged" "$temporary"
+    [ -L "$temporary" ] && [ "$(LC_ALL=C readlink "$temporary")" = "$staged" ] ||
         fail "$temporary: temporary symbolic link does not point to $staged"
     link_temporary=$temporary
     check_stable_path
-    mv -f "$link_temporary" "$stable"
+    LC_ALL=C mv -f "$link_temporary" "$stable"
     link_temporary=
 
     printf 'terminus: placed version %s at %s\n' "$version" "$stable"
@@ -275,5 +272,5 @@ stage() {
         printf '  %s\n' "$present"
     done
 
-    "$stable" install
+    LC_ALL=C "$stable" install
 }
