@@ -622,8 +622,8 @@ pub(crate) fn apply(
     let continues_from = continues_from(store.conn(), &session_key, &scan)?;
 
     // The project comes from the session's FIRST `cwd` record, and the upsert
-    // below coalesces it, so a tail pass never revises what the first pass
-    // established - 19 of 1,253 real transcripts carry more than one distinct
+    // below keeps the stored pair once the row has a `cwd`, so a tail pass never
+    // revises what the first pass established - 19 of 1,253 real transcripts carry more than one distinct
     // `cwd` and belong to the directory the session started in. Resolution
     // happens here, on the writer, and outside the transaction: it may spawn
     // git, and a write transaction held across a subprocess would stop MCP
@@ -1625,8 +1625,13 @@ fn first_cwd(scan: &Scan) -> Option<String> {
 ///
 /// Every column that describes the session as a whole is `coalesce`d onto what
 /// is already there: a tail pass sees only the tail, and `session_id`, `cwd`,
-/// the project, the sidecar's parent and the first turn's timestamp were
-/// established by the first pass.
+/// the sidecar's parent and the first turn's timestamp were established by the
+/// first pass.
+///
+/// `project` and `project_pre_worktree` are one value and move together (#155):
+/// a stored row with no `cwd` takes both from the first pass whose scan has
+/// one, a null worktree key included, and once the row has a `cwd` both stay as
+/// stored. The test is the stored `cwd`, never the stored `project`.
 ///
 /// `branch` runs the other way, like `last_turn_at`: it is the `gitBranch` of the
 /// last record that carried one, so a tail that names a branch replaces what is
@@ -1685,9 +1690,16 @@ fn write_session_meta(tx: &Connection, row: MetaRow<'_>) -> Result<()> {
             last_turn_at = coalesce(excluded.last_turn_at, session_meta.last_turn_at),
             cwd = coalesce(session_meta.cwd, excluded.cwd),
             branch = coalesce(excluded.branch, session_meta.branch),
-            project = coalesce(session_meta.project, excluded.project),
-            project_pre_worktree = coalesce(
-                session_meta.project_pre_worktree, excluded.project_pre_worktree),
+            project = CASE
+                WHEN session_meta.cwd IS NULL AND excluded.cwd IS NOT NULL
+                    THEN excluded.project
+                ELSE session_meta.project
+            END,
+            project_pre_worktree = CASE
+                WHEN session_meta.cwd IS NULL AND excluded.cwd IS NOT NULL
+                    THEN excluded.project_pre_worktree
+                ELSE session_meta.project_pre_worktree
+            END,
             parent_session_key = coalesce(
                 session_meta.parent_session_key, excluded.parent_session_key),
             agent_meta = coalesce(session_meta.agent_meta, excluded.agent_meta),

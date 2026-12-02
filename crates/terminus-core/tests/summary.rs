@@ -276,6 +276,16 @@ fn project_row(conn: &Connection, project: Option<&str>, pre: Option<&str>) -> O
     .ok()
 }
 
+/// The project pair `session_meta` holds for the store's one session.
+fn meta_pair(conn: &Connection) -> (Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT project, project_pre_worktree FROM session_meta",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
 #[test]
 fn the_summary_reconciles_on_every_path_ingest_has() {
     let world = World::new();
@@ -365,7 +375,7 @@ fn a_project_learnt_on_the_second_pass_moves_the_whole_count_off_the_null_pair()
 }
 
 #[test]
-fn a_tail_that_opens_in_a_worktree_leaves_no_row_for_the_repository_alone() {
+fn a_tail_that_opens_in_a_worktree_keeps_the_pair_the_session_started_in() {
     let world = World::new();
     let repo = world.cwd("repo");
     let worktree = world.cwd("repo/.claude/worktrees/wt");
@@ -378,14 +388,12 @@ fn a_tail_that_opens_in_a_worktree_leaves_no_row_for_the_repository_alone() {
 
     testkit::check_summary(&two).unwrap();
     testkit::check_summary(&one).unwrap();
-    assert_eq!(project_row(&two, Some(&repo), None), None, "a stale pair");
-    assert_eq!(
-        project_row(&two, Some(&repo), Some(&worktree)),
-        Some((1, 5))
-    );
-    // `session_meta` itself differs between the two stores here: the one pass
-    // saw the repository first and never the worktree's key.
-    assert_eq!(project_row(&one, Some(&repo), None), Some((1, 5)));
+    let pair = (Some(repo.clone()), None);
+    assert_eq!(meta_pair(&two), pair);
+    assert_eq!(meta_pair(&one), pair);
+    assert_eq!(project_row(&two, Some(&repo), Some(&worktree)), None);
+    assert_eq!(project_row(&two, Some(&repo), None), Some((1, 5)));
+    assert_eq!(summary_rows(&two), summary_rows(&one));
 }
 
 const FOLDER: &str = "-tmp-session-rows";
