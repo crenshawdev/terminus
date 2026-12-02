@@ -396,6 +396,84 @@ fn a_tail_that_opens_in_a_worktree_keeps_the_pair_the_session_started_in() {
     assert_eq!(summary_rows(&two), summary_rows(&one));
 }
 
+/// Records `from..to` of a `talk`, so a later pass can carry the next ones.
+fn turns(cwd: Option<&str>, from: usize, to: usize) -> String {
+    talk(cwd, "d1", to)
+        .split_inclusive('\n')
+        .skip(from)
+        .collect()
+}
+
+#[test]
+fn a_cwd_that_arrives_late_brings_both_keys_with_it() {
+    let world = World::new();
+    let repo = world.cwd("repo");
+    let worktree = world.cwd("repo/.claude/worktrees/wt");
+    let prefix = turns(None, 0, 2);
+    let whole = format!("{prefix}{}", turns(Some(&worktree), 2, 5));
+    let (two, one) = two_passes_and_one(&world, &prefix, &whole);
+
+    testkit::check_summary(&two).unwrap();
+    testkit::check_summary(&one).unwrap();
+    let pair = (Some(repo.clone()), Some(worktree.clone()));
+    assert_eq!(meta_pair(&two), pair);
+    assert_eq!(meta_pair(&one), pair);
+    assert_eq!(summary_rows(&two), summary_rows(&one));
+    assert_eq!(
+        project_row(&two, Some(&repo), Some(&worktree)),
+        Some((1, 5))
+    );
+    assert_eq!(project_row(&two, None, None), None, "a stale null pair");
+}
+
+#[test]
+fn the_pair_the_first_cwd_brought_does_not_move_on_a_later_pass() {
+    let world = World::new();
+    let repo = world.cwd("repo");
+    let worktree = world.cwd("repo/.claude/worktrees/wt");
+    let path = world.main_path("-tmp-split", "dddddddd-0000-4000-8000-000000000001");
+    let data = world.data("three");
+    let mut text = String::new();
+    for pass in [
+        turns(None, 0, 2),
+        turns(Some(&repo), 2, 4),
+        turns(Some(&worktree), 4, 6),
+    ] {
+        text.push_str(&pass);
+        write(&path, &text);
+        committed(ingest::run_with(&data, &path, &world.config()).unwrap());
+    }
+    let conn = open(&data);
+
+    testkit::check_summary(&conn).unwrap();
+    assert_eq!(meta_pair(&conn), (Some(repo.clone()), None));
+    assert_eq!(project_row(&conn, Some(&repo), None), Some((1, 6)));
+    assert_eq!(project_row(&conn, Some(&repo), Some(&worktree)), None);
+}
+
+#[test]
+fn a_row_with_a_cwd_keeps_null_keys_when_a_later_pass_brings_a_cwd() {
+    let world = World::new();
+    let repo = world.cwd("repo");
+    let worktree = world.cwd("repo/.claude/worktrees/wt");
+    let path = world.main_path("-tmp-split", "dddddddd-0000-4000-8000-000000000001");
+    let data = world.data("nulled");
+    let first = turns(Some(&repo), 0, 2);
+    write(&path, &first);
+    committed(ingest::run_with(&data, &path, &world.config()).unwrap());
+    open(&data)
+        .execute(
+            "UPDATE session_meta SET project = NULL, project_pre_worktree = NULL",
+            [],
+        )
+        .unwrap();
+    write(&path, &format!("{first}{}", turns(Some(&worktree), 2, 4)));
+    committed(ingest::run_with(&data, &path, &world.config()).unwrap());
+
+    // Only `session_meta`: the SQL edit left the summary behind on purpose.
+    assert_eq!(meta_pair(&open(&data)), (None, None));
+}
+
 const FOLDER: &str = "-tmp-session-rows";
 
 #[test]
