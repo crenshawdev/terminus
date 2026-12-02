@@ -24,7 +24,8 @@
 //! system tools the script calls, and nothing else. The system folders cannot
 //! be on it: `/usr/bin/claude` is a real Claude Code, and no test may start
 //! one. The tools folder is also how a test leaves `sha256sum` out or swaps in
-//! a fake `uname`.
+//! a fake `uname`, or swaps every tool for a stand-in that records its `LC_ALL`
+//! and then runs the real one.
 //!
 //! `s_server -WWW` answers a missing file with `200 ok` and an error text, so
 //! every real-server test serves the manifest, its signature and the binary,
@@ -654,6 +655,79 @@ exec '@CP@' '@SERVED@'/"${url##*/}" "$out"
         self.root.join("curl.log")
     }
 
+    fn locale_log(&self) -> PathBuf {
+        self.root.join("locale.log")
+    }
+
+    /// An executable script at `folder/name` holding `body`.
+    fn script_at(folder: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A tools folder where every tool in [`TOOLS`] but `without`, and
+    /// `shasum`, is a stand-in. Each appends `name`, the `LC_ALL` it was given
+    /// (`unset` when it got none) and its arguments to the locale log, then
+    /// `exec`s the real tool, so stdin and arguments reach it untouched.
+    fn recording_tools(&self, name: &str, without: &[&str]) -> PathBuf {
+        let scripts = self.root.join(format!("{name}-scripts"));
+        let real_shasum = shasum();
+        let stand_ins: Vec<(&str, PathBuf)> = TOOLS
+            .iter()
+            .copied()
+            .filter(|tool| !without.contains(tool))
+            .map(|tool| (tool, which(tool).unwrap_or_else(|| panic!("{tool} is not on PATH"))))
+            .chain([("shasum", real_shasum)])
+            .map(|(tool, real)| {
+                let body = "#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' '@NAME@' \"${LC_ALL-unset}\" \"$*\" >> '@LOG@'\nexec '@REAL@' \"$@\"\n"
+                    .replace("@NAME@", tool)
+                    .replace("@LOG@", &self.locale_log().display().to_string())
+                    .replace("@REAL@", &real.display().to_string());
+                (tool, Self::script_at(&scripts, tool, &body))
+            })
+            .collect();
+        let swap: Vec<(&str, &Path)> = stand_ins
+            .iter()
+            .map(|(tool, path)| (*tool, path.as_path()))
+            .collect();
+        self.tools_folder(name, without, &swap)
+    }
+
+    /// Serve `version` as a stand-in for `terminus` that records the same as
+    /// the tool stand-ins, under the name `terminus`, and does nothing else.
+    /// It has no marker, and the version in its text gives each its own digest.
+    fn serve_recorder(&self, version: &str) -> Vec<u8> {
+        let body = "#!/bin/sh\nprintf 'terminus\\t%s\\t%s\\n' \"${LC_ALL-unset}\" \"$*\" >> '@LOG@'\n# @VERSION@\n"
+            .replace("@LOG@", &self.locale_log().display().to_string())
+            .replace("@VERSION@", version);
+        let binary = self.binary();
+        Self::script_at(
+            &self.served,
+            binary.file_name().unwrap().to_str().unwrap(),
+            &body,
+        );
+        self.serve_manifest(version, &sha256(&binary));
+        std::fs::read(binary).unwrap()
+    }
+
+    /// The locale log as `(name, LC_ALL, arguments)`, in order.
+    fn locale_records(&self) -> Vec<(String, String, String)> {
+        std::fs::read_to_string(self.locale_log())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let mut parts = line.splitn(3, '\t');
+                let mut next = || parts.next().unwrap_or_default().to_owned();
+                (next(), next(), next())
+            })
+            .collect()
+    }
+
     /// The URLs the fake `curl` was asked for, in order.
     fn curl_urls(&self) -> Vec<String> {
         std::fs::read_to_string(self.curl_log())
@@ -920,6 +994,58 @@ fn a_home_dash_would_change_is_refused(shell: Shell) {
         assert!(output.status.success(), "{}", text(&output));
     }
     fx.assert_linked("1.0.0", &bytes);
+}
+
+/// Every program the script starts, the final `terminus install` included,
+/// gets `LC_ALL=C` from a prefix on its own command, with the script run under
+/// `LANG=C.UTF-8` from a HOME holding `ü` (#154). Run one installs over a
+/// marked plain file, which reaches `grep`; run two installs a newer version
+/// without `sha256sum`, which reaches `shasum` and reads run one's link back.
+/// The served stand-in has no marker, so run two succeeds only by knowing that
+/// link as its own, from paths built out of HOME a second time.
+fn every_tool_gets_lc_all_c_from_a_utf8_home(shell: Shell) {
+    let mut fx = fixture(shell);
+    fx.home = fx.root.join("jürgen");
+    std::fs::create_dir_all(&fx.home).unwrap();
+    let run = |tools: &Path| {
+        let mut command = fx.command_with(&[fx.server.url()], tools);
+        command.env("LANG", "C.UTF-8");
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        text(&output)
+    };
+
+    copy_build(&fx.stable(), "");
+    let first = fx.serve_recorder("1.0.0");
+    run(&fx.recording_tools("recording-1", &[]));
+    fx.assert_linked("1.0.0", &first);
+
+    let second = fx.serve_recorder("2.0.0");
+    let said = run(&fx.recording_tools("recording-2", &["sha256sum"]));
+    fx.assert_linked("2.0.0", &second);
+    assert!(fx.version_file("1.0.0").is_file());
+    assert!(
+        said.contains("\n  1.0.0\n") && said.contains("\n  2.0.0\n"),
+        "{said}"
+    );
+
+    let records = fx.locale_records();
+    let wrong: Vec<_> = records
+        .iter()
+        .filter(|(_, lc_all, _)| lc_all != "C")
+        .collect();
+    assert!(wrong.is_empty(), "started without LC_ALL=C: {wrong:?}");
+    for name in TOOLS.iter().chain(&["shasum"]) {
+        assert!(
+            records.iter().any(|(called, ..)| called == name),
+            "{name} was never started: {records:?}"
+        );
+    }
+    let installs = records
+        .iter()
+        .filter(|(name, _, args)| name == "terminus" && args == "install")
+        .count();
+    assert_eq!(installs, 2, "{records:?}");
 }
 
 /// The line every bad signature is refused with, and nothing else on stderr.
@@ -1287,6 +1413,7 @@ both_shells!(
     a_piped_script_installs_from_its_source,
     a_cut_off_script_runs_nothing,
     a_home_dash_would_change_is_refused,
+    every_tool_gets_lc_all_c_from_a_utf8_home,
     a_failed_manifest_download_is_refused,
     a_missing_signature_is_refused,
     a_failed_binary_download_is_refused,
