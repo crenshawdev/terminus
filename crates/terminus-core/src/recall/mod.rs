@@ -21,7 +21,7 @@ pub mod search;
 mod unindexable;
 
 pub use context::{ContextTurn, Window, MAX_CONTEXT_SIDE};
-pub use excerpt::{Reads, EXCERPT_CHARS};
+pub use excerpt::EXCERPT_CHARS;
 pub use get::{Absent, Fetched, Record};
 pub use query::{EntityMatch, Query, MAX_QUERY_TOKENS};
 pub use scope::{Reason, Scope};

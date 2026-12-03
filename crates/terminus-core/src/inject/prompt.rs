@@ -580,7 +580,7 @@ fn selected(
             &Redaction::of(config),
             super::neutralize,
         ) {
-            Ok(_) => {
+            Ok(()) => {
                 let text = render(&hits, budget(config), decision);
                 // What the render showed with text and nothing else: a turn
                 // shown as the mark alone is not in `decision.injected`, and a

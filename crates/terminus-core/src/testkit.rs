@@ -510,6 +510,8 @@ pub fn archive_digest(conn: &rusqlite::Connection) -> String {
 /// The block count is the instrument for the archive's whole claim: "reading a
 /// single turn decompresses only the blocks that turn occupies" is a statement
 /// about a number, so the number is measured rather than argued from the code.
+/// It is how far the read log's totals for `conn`'s database moved across the
+/// read.
 ///
 /// Panics rather than returning an error: every caller is a test that named a
 /// turn it just wrote.
@@ -529,16 +531,18 @@ pub fn read_turn(conn: &rusqlite::Connection, turn_id: i64) -> (Vec<u8>, usize) 
         .unwrap_or_else(|e| panic!("turn {turn_id}: {e}"));
 
     // The product's own read path, because the block count is the product's.
+    let before = crate::store::archive::read_log::totals(conn);
     let read = crate::store::archive::ranges(conn, &session_key, &[(offset as u64, len as u64)])
         .unwrap_or_else(|e| panic!("archive for {session_key}: {e}"))
         .unwrap_or_else(|| panic!("{session_key} has stored bytes"));
+    let moved = crate::store::archive::read_log::totals(conn).since(before);
     let bytes = read
         .bytes
         .into_iter()
         .next()
         .expect("one range asked, one answered")
         .expect("a turn's range is inside its own session stream");
-    (bytes, read.blocks_decompressed)
+    (bytes, moved.blocks_decompressed)
 }
 
 // The archive as the tests read it. Every helper below uses its own SQL and

@@ -17,7 +17,7 @@
 //! **Only the covering block rows, once per search.** Each turn
 //! reads only the block rows its `stream_offset` and `byte_len` cover. Hits are
 //! grouped by session, so a row that several hits share is fetched and
-//! decompressed once per search, and [`Reads`] counts both.
+//! decompressed once per search.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -46,27 +46,6 @@ pub const EXCERPT_CHARS: usize = 240;
 /// exactly the character that arrives as mojibake.
 pub const ELISION: &str = "...";
 
-/// What a read cost: block rows fetched from the database and blocks
-/// decompressed.
-///
-/// An instrument, not an answer, and in the normal build for the same reason
-/// [`archive::Ranges::blocks_decompressed`] is: "a turn read fetches only the
-/// rows it covers" is a claim about a number, so the number is measured rather
-/// than argued from the shape of the code.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Reads {
-    pub block_rows: usize,
-    pub blocks_decompressed: usize,
-}
-
-impl Reads {
-    /// Count one session's read.
-    pub(crate) fn add(&mut self, read: &archive::Ranges) {
-        self.block_rows += read.rows_fetched;
-        self.blocks_decompressed += read.blocks_decompressed;
-    }
-}
-
 /// Give every hit an excerpt, reading each covering block row once.
 ///
 /// A session whose rows will not read, a range that will not read, a record that is not
@@ -86,7 +65,7 @@ pub fn attach(
     query: &Query,
     hits: &mut [Hit],
     redaction: &Redaction,
-) -> Result<Reads> {
+) -> Result<()> {
     attach_scrubbed(conn, query, hits, redaction, unchanged)
 }
 
@@ -102,10 +81,9 @@ pub fn attach_scrubbed(
     hits: &mut [Hit],
     redaction: &Redaction,
     scrub: fn(&str) -> Cow<'_, str>,
-) -> Result<Reads> {
-    let mut reads = Reads::default();
+) -> Result<()> {
     if hits.is_empty() {
-        return Ok(reads);
+        return Ok(());
     }
 
     let coordinates = coordinates(conn, hits)?;
@@ -132,15 +110,13 @@ pub fn attach_scrubbed(
         let Some(read) = archive::ranges(conn, &session_key, &wanted)? else {
             continue;
         };
-        reads.add(&read);
-
         for ((index, _), bytes) in located.into_iter().zip(read.bytes) {
             let Ok(bytes) = bytes else { continue };
             hits[index].excerpt = of_record_scrubbed(query, &bytes, redaction, scrub);
         }
     }
 
-    Ok(reads)
+    Ok(())
 }
 
 /// `(stream_offset, byte_len)` for every hit, in one statement.

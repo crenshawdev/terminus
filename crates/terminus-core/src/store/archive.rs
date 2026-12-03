@@ -20,12 +20,6 @@ pub struct Ranges {
     /// One entry per range asked for, in the same order. A range that would
     /// not read fails alone.
     pub bytes: Vec<Result<Vec<u8>>>,
-    /// Block rows fetched from the database, each once however many ranges
-    /// need it.
-    pub rows_fetched: usize,
-    /// Blocks decompressed to cut every range, each once however many ranges
-    /// need it.
-    pub blocks_decompressed: usize,
 }
 
 /// Read `(stream_offset, byte_len)` ranges out of one session, fetching and
@@ -55,11 +49,7 @@ pub fn ranges(
                     })
                 })
                 .collect();
-            return Ok(Some(Ranges {
-                bytes,
-                rows_fetched: 0,
-                blocks_decompressed: 0,
-            }));
+            return Ok(Some(Ranges { bytes }));
         }
     };
 
@@ -133,11 +123,7 @@ pub fn ranges(
         .collect();
     #[cfg(feature = "testkit")]
     read_log::record(conn, rows.len(), reader.blocks_decompressed());
-    Ok(Some(Ranges {
-        bytes,
-        rows_fetched: rows.len(),
-        blocks_decompressed: reader.blocks_decompressed(),
-    }))
+    Ok(Some(Ranges { bytes }))
 }
 
 /// One session's whole uncompressed stream, from every row in `block_no`
