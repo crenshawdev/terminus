@@ -635,3 +635,101 @@ fn archived_control_characters_print_escaped_in_the_listing() {
         assert!(line.contains(escaped), "{label} lacks {escaped}: {line}");
     }
 }
+
+/// Two finalized sessions in two projects: [`SESSION`] stays in `project-alpha`
+/// and [`OLDER_SESSION`] is moved to `project-beta` once both are archived.
+/// Returns the two project keys.
+fn two_projects(bench: &Bench) -> (String, String) {
+    bench.place(SESSION, FIRST_TURN_SECONDS_AGO);
+    bench.place(OLDER_SESSION, OLDER_FIRST_TURN_SECONDS_AGO);
+    bench.ingest();
+    let alpha = bench
+        .root
+        .join("project-alpha")
+        .to_string_lossy()
+        .into_owned();
+    let beta = bench
+        .root
+        .join("project-beta")
+        .to_string_lossy()
+        .into_owned();
+    let moved = bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = ?1, project_pre_worktree = ?1
+             WHERE session_key LIKE ?2",
+            rusqlite::params![beta, format!("%{OLDER_SESSION}.jsonl")],
+        )
+        .unwrap();
+    assert_eq!(moved, 1, "the premise: the older session has a meta row");
+    (alpha, beta)
+}
+
+/// The session ids `terminus observations --json <args>` lists, in order.
+fn listed_sessions(bench: &Bench, project: &str) -> Vec<String> {
+    let out = bench.run(&["observations", "--project", project, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value = document(&out);
+    value["data"]["observations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no observations array: {value}"))
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn observation_rows(bench: &Bench) -> i64 {
+    bench
+        .conn()
+        .query_row("SELECT count(*) FROM observations", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A project excluded after its session was archived drops out of `*`, and the
+/// row stays in the table: exclusion hides, it does not delete.
+#[test]
+fn an_excluded_projects_observation_is_not_listed() {
+    let bench = bench();
+    let (_, beta) = two_projects(&bench);
+    let mut before = listed_sessions(&bench, "*");
+    before.sort();
+    assert_eq!(
+        before,
+        vec![SESSION, OLDER_SESSION],
+        "the control: both are listed before the exclusion"
+    );
+
+    std::fs::write(
+        bench.config_dir.join("terminus.toml"),
+        format!("exclude = [{beta:?}]\n"),
+    )
+    .unwrap();
+
+    assert_eq!(listed_sessions(&bench, "*"), vec![SESSION]);
+    assert_eq!(observation_rows(&bench), 2, "the excluded row was deleted");
+}
+
+/// Naming a project lists only that project's observation.
+#[test]
+fn a_named_project_lists_only_its_observation() {
+    let bench = bench();
+    let (alpha, beta) = two_projects(&bench);
+
+    assert_eq!(listed_sessions(&bench, &alpha), vec![SESSION]);
+    assert_eq!(listed_sessions(&bench, &beta), vec![OLDER_SESSION]);
+}
+
+/// Excluding `/` reads nothing, whatever the table holds.
+#[test]
+fn excluding_the_root_lists_no_observation() {
+    let bench = bench();
+    two_projects(&bench);
+    std::fs::write(
+        bench.config_dir.join("terminus.toml"),
+        "exclude = [\"/\"]\n",
+    )
+    .unwrap();
+
+    assert!(listed_sessions(&bench, "*").is_empty());
+    assert_eq!(observation_rows(&bench), 2, "the rows were deleted");
+}
