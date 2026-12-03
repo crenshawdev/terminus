@@ -117,3 +117,44 @@ pub fn observations(conn: &Connection, scoped: &Scoped) -> Result<Vec<Observatio
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
 }
+
+/// One visible session's place in `usage`'s two archive tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRow {
+    pub project: Option<String>,
+    /// The first seven characters of `first_turn_at`.
+    pub month: Option<String>,
+    /// The summed length of the session's block bytes, zero for a session with none.
+    pub bytes: i64,
+}
+
+/// What `usage` buckets: one row per session `scoped` allows, with its stored bytes.
+///
+/// The `blocks` join is the only one-to-many in the statement, so the `GROUP BY`
+/// leaves one row per session and a session with no blocks still counts.
+pub fn archive_rows(conn: &Connection, scoped: &Scoped) -> Result<Vec<ArchiveRow>> {
+    if scoped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT m.project, substr(m.first_turn_at, 1, 7), coalesce(sum(length(b.bytes)), 0)
+         FROM sessions s
+         LEFT JOIN session_meta m ON m.session_key = s.session_key
+         LEFT JOIN blocks b ON b.session_no = s.session_no
+         WHERE 1 = 1",
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    scoped.push_filter(&mut sql, &mut params);
+    sql.push_str(" GROUP BY s.session_no");
+
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        Ok(ArchiveRow {
+            project: r.get(0)?,
+            month: r.get(1)?,
+            bytes: r.get(2)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}

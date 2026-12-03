@@ -555,6 +555,38 @@ fn an_excluded_project_is_in_neither_archive_total() {
     );
 }
 
+/// Excluding `/` is "read nothing": a session with no project and one with no
+/// meta row are not counted either, though the file's own footprint still is.
+#[test]
+fn excluding_the_root_counts_nothing_even_for_sessions_no_project_names() {
+    let (bench, keys) = stocked();
+    {
+        let conn = bench.conn();
+        conn.execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM session_meta WHERE session_key = ?1",
+            [key_of(&keys[1])],
+        )
+        .unwrap();
+    }
+    bench.config("exclude = [\"/\"]\n");
+
+    let out = bench.run(&["usage", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value = document(&out);
+    let data = &value["data"];
+
+    assert_eq!(data["sessions"], 0, "{value}");
+    assert_eq!(data["archive_bytes"], 0, "{value}");
+    assert_eq!(data["by_project"], serde_json::json!([]), "{value}");
+    assert_eq!(data["by_month"], serde_json::json!([]), "{value}");
+    assert!(data["file_bytes"].as_i64().unwrap() > 0, "{value}");
+}
+
 /// A machine that has never ingested: an answer, exit 0, and no store created
 /// by the asking.
 #[test]

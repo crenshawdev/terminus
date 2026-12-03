@@ -23,16 +23,17 @@
 //! 272,048 rows to compute the same numbers.
 //!
 //! It opens through [`super::read`] because it is a read: a question about how
-//! big the store is must not create one, and every per-project number goes
-//! through `config::visible` for the same reason every other read does -
-//! exclusion is retroactive, so a project excluded after its sessions
-//! were archived must not appear in a report of what is stored.
+//! big the store is must not create one, and every per-project number comes
+//! from one core statement that carries the scope predicate, for the same
+//! reason every other read does - exclusion is retroactive, so a project
+//! excluded after its sessions were archived must not appear in a report of
+//! what is stored. The footprint is the file's own and ignores exclusion.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
-use terminus_core::config::visible;
-use terminus_core::store::archive;
+use terminus_core::recall::listing;
+use terminus_core::recall::scope::{self, Scope};
 
 use super::json::Document;
 use super::read::{self, Opened, Reader};
@@ -141,48 +142,23 @@ struct Usage {
 /// `&Connection` this signature would have to spell.
 fn measure(reader: &Reader) -> terminus_core::Result<Usage> {
     let conn = reader.store().conn();
-    let config = reader.config();
-    // The visibility gate first, and it is the only place exclusion is decided.
-    // A second `WHERE project NOT IN (...)` written here would be a second
-    // definition of what a read may see, which is the drift `config::visible`
-    // exists to prevent.
-    let visible = visible::sessions(conn, config)?;
-
-    // The month and the stored bytes for every session in the store, keyed on
-    // `session_key` so the visible set decides which of them count.
-    let mut months: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut statement = conn.prepare(
-        "SELECT s.session_key, substr(m.first_turn_at, 1, 7)
-           FROM sessions s LEFT JOIN session_meta m USING (session_key)",
-    )?;
-    let mut cursor = statement.query([])?;
-    while let Some(row) = cursor.next()? {
-        months.insert(row.get(0)?, row.get(1)?);
-    }
-    let stored = archive::stored_bytes(conn)?;
+    // The scope decides in the core statement, and `usage` reads everything it
+    // allows, so a predicate written here would be a second one.
+    let scoped = scope::resolve(conn, reader.config(), &Scope::Everything)?;
 
     let mut usage = Usage::default();
     let mut by_project: BTreeMap<Option<String>, Bucket> = BTreeMap::new();
     let mut by_month: BTreeMap<Option<String>, Bucket> = BTreeMap::new();
-    for session in &visible {
-        // A session with a row in `sessions` always has a length; the default
-        // covers only the impossible case of a key that vanished between the
-        // two statements, and counts it as a session with no bytes rather than
-        // dropping it out of the session count.
-        let month = months.get(&session.session_key).cloned().flatten();
-        let bytes = stored.get(&session.session_key).copied().unwrap_or(0);
+    for row in listing::archive_rows(conn, &scoped)? {
         usage.sessions += 1;
-        usage.archive_bytes += bytes;
-        for (buckets, key) in [
-            (&mut by_project, session.project.clone()),
-            (&mut by_month, month),
-        ] {
+        usage.archive_bytes += row.bytes;
+        for (buckets, key) in [(&mut by_project, row.project), (&mut by_month, row.month)] {
             let bucket = buckets.entry(key.clone()).or_insert_with(|| Bucket {
                 key,
                 ..Bucket::default()
             });
             bucket.sessions += 1;
-            bucket.bytes += bytes;
+            bucket.bytes += row.bytes;
         }
     }
     // Biggest first, which is the order the question is asked in. The unnamed

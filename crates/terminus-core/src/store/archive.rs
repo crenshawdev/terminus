@@ -204,18 +204,6 @@ pub fn rows(conn: &Connection, session_key: &str) -> Result<Vec<Row>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Every session's stored archive bytes, by `session_key`: the sum of its
-/// block rows' lengths.
-pub fn stored_bytes(conn: &Connection) -> Result<BTreeMap<String, i64>> {
-    let mut statement = conn.prepare(
-        "SELECT s.session_key, coalesce(sum(length(b.bytes)), 0)
-           FROM sessions s LEFT JOIN blocks b USING (session_no)
-          GROUP BY s.session_key",
-    )?;
-    let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
-}
-
 /// What an append needs from one session's rows.
 pub(crate) struct AppendState {
     /// Every stored hash in `block_no` order, or why the list will not serve:
