@@ -314,7 +314,20 @@ fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure>
     let mut last: Option<String> = None;
 
     for session in &sessions {
-        let evicted = session.evicted;
+        // The flag is read again under the same snapshot as the stream: the
+        // listing was read before the loop, and retention can evict a session
+        // between that read and this one.
+        let key = &session.session_key;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| Failure::Operational(format!("{key}: {e}")))?;
+        let evicted: bool = tx
+            .query_row(
+                "SELECT coalesce((SELECT is_evicted FROM session_meta WHERE session_key = ?1), 0) <> 0",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(|e| Failure::Operational(format!("{key}: {e}")))?;
 
         // An evicted session has no block rows, on purpose, so there is no
         // stream to read out of it. Its file is written empty rather than
@@ -322,15 +335,13 @@ fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure>
         // file would read as an export that lost something.
         let stream = match evicted {
             true => Vec::new(),
-            false => archive::stream(conn, &session.session_key)
-                .map_err(|e| Failure::Operational(format!("{}: {e}", session.session_key)))?
+            false => archive::stream(&tx, key)
+                .map_err(|e| Failure::Operational(format!("{key}: {e}")))?
                 .map_err(|e| {
-                    Failure::Operational(format!(
-                        "{} could not be read out of the archive: {e}",
-                        session.session_key
-                    ))
+                    Failure::Operational(format!("{key} could not be read out of the archive: {e}"))
                 })?,
         };
+        drop(tx);
         let name = file_name(session.session_no, &session.session_key);
         write_owner_only(&destination.join(&name), &stream)
             .map_err(|e| Failure::Operational(format!("{name} could not be written: {e}")))?;
