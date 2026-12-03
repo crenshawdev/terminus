@@ -1,12 +1,10 @@
 //! `terminus sessions`: every session a read path may see.
 //!
-//! **Through `config::visible::sessions`, not through `visible::projects`.**
-//! The hot query paths stay on that project-only projection because the
-//! per-session `count(*)` costs ~7 ms on a real store and search cannot spend
-//! that before it starts. This is a listing: the counts ARE what it is for, it
-//! runs when a person asks for it, and going through the module every read path
-//! is required to use is what makes the exclusion gate one gate rather than two
-//! that can disagree.
+//! **One statement, in `recall::listing`.** The rows, their counts and the
+//! columns this command displays come from a single core query that carries the
+//! scope and the exclusions, so this file decides neither. The counts ARE what
+//! a listing is for and it runs when a person asks for it, which is why it is
+//! not the project-only projection the hot query paths use.
 //!
 //! Exclusion is applied retroactively, which is all a read path does about it:
 //! no flag is written at ingest, the predicate is re-applied on every read, and
@@ -15,9 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use terminus_core::config::visible;
 use terminus_core::observe::egress::Redaction;
-use terminus_core::recall::scope;
+use terminus_core::recall::{listing, scope};
 
 use super::json::Document;
 use super::read::{self, Opened};
@@ -38,34 +35,6 @@ pub fn run(args: Args) -> Result<(), Failure> {
         return read::empty(empty(), &reason.to_string(), args.json);
     }
 
-    // Inlined rather than a helper taking a connection: `rusqlite` is
-    // deliberately not named in this crate (the house rule `status` states), and
-    // a function signature is where the type would have to be written.
-    let details: BTreeMap<String, Detail> = {
-        let mut statement = op(conn.prepare(
-            "SELECT session_key, branch, first_turn_at, last_turn_at,
-                    parent_session_key IS NOT NULL, is_evicted
-             FROM session_meta",
-        ))?;
-        let rows = op(statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                Detail {
-                    branch: row.get(1)?,
-                    first_turn_at: row.get(2)?,
-                    last_turn_at: row.get(3)?,
-                    sidecar: row.get::<_, i64>(4)? != 0,
-                    evicted: row.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
-                },
-            ))
-        }))?;
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let (key, detail) = op(row)?;
-            out.insert(key, detail);
-        }
-        out
-    };
     // A store older than this build has no such table yet, and `read::open` has
     // already said the store is out of date, so it's a listing without titles.
     let titles: BTreeMap<String, String> =
@@ -85,19 +54,8 @@ pub fn run(args: Args) -> Result<(), Failure> {
         };
     let redaction = Redaction::of(config);
     let mut listed: Vec<Listing> = Vec::new();
-    for session in visible::sessions(conn, config)? {
-        // The scope narrows what is listed; `visible::sessions` has already
-        // decided what may be listed at all.
-        if let Some(wanted) = scoped.project() {
-            if session.project.as_deref() != Some(wanted) {
-                continue;
-            }
-        }
-        let detail = details
-            .get(&session.session_key)
-            .cloned()
-            .unwrap_or_default();
-        if !args.window.covers(&detail) {
+    for session in listing::sessions(conn, &scoped)? {
+        if !args.window.covers(&session) {
             continue;
         }
         // Claude can run this through `Bash`, so a title gets the same filter an
@@ -109,11 +67,7 @@ pub fn run(args: Args) -> Result<(), Failure> {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-        listed.push(Listing {
-            session,
-            detail,
-            title,
-        });
+        listed.push(Listing { session, title });
         if listed.len() == args.limit {
             break;
         }
@@ -127,17 +81,17 @@ pub fn run(args: Args) -> Result<(), Failure> {
     for listing in &listed {
         outln!(
             "{}  {}  {} turn(s)  {}  {}{}{}{}",
-            day(listing.detail.first_turn_at.as_deref()),
+            day(listing.session.first_turn_at.as_deref()),
             file_name(&listing.session.session_key),
             listing.session.turns,
             listing.session.project.as_deref().unwrap_or("(no project)"),
-            listing.detail.branch.as_deref().unwrap_or("(no branch)"),
-            if listing.detail.sidecar {
+            listing.session.branch.as_deref().unwrap_or("(no branch)"),
+            if listing.session.sidecar {
                 "  (subagent)"
             } else {
                 ""
             },
-            if listing.detail.evicted {
+            if listing.session.evicted {
                 "  (evicted)"
             } else {
                 ""
@@ -157,28 +111,10 @@ pub fn run(args: Args) -> Result<(), Failure> {
     Ok(())
 }
 
-/// One listed session: what the exclusion gate returned, plus what only
-/// `session_meta` holds.
+/// One listed session: the row the core statement returned, plus its title.
 struct Listing {
-    session: visible::Session,
-    detail: Detail,
+    session: listing::Session,
     title: Option<String>,
-}
-
-/// The columns a listing shows that `visible::Session` does not carry.
-///
-/// A second read rather than a widened projection: `config::visible` is the
-/// exclusion gate every read path shares, and widening its row for one command's
-/// display columns would put this command's needs in every other command's
-/// query.
-#[derive(Debug, Clone, Default)]
-struct Detail {
-    branch: Option<String>,
-    first_turn_at: Option<String>,
-    last_turn_at: Option<String>,
-    /// A sidecar is a session whose `parent_session_key` is non-null.
-    sidecar: bool,
-    evicted: bool,
 }
 
 /// A store error is operational (exit 1), never misuse.
@@ -200,9 +136,9 @@ pub struct Window {
 }
 
 impl Window {
-    fn covers(&self, detail: &Detail) -> bool {
+    fn covers(&self, session: &listing::Session) -> bool {
         if let Some(since) = &self.since {
-            match &detail.last_turn_at {
+            match &session.last_turn_at {
                 Some(last) if last.as_str() >= since.as_str() => {}
                 // A session with no timestamps is outside every window, for the
                 // reason a turn with none is: it cannot say when it happened, so
@@ -211,7 +147,7 @@ impl Window {
             }
         }
         if let Some(until) = &self.until {
-            match &detail.first_turn_at {
+            match &session.first_turn_at {
                 Some(first) if first.as_str() <= until.as_str() => {}
                 _ => return false,
             }
@@ -226,13 +162,13 @@ fn value(listing: &Listing) -> serde_json::Value {
         "session_no": listing.session.session_no,
         "project": listing.session.project,
         "project_pre_worktree": listing.session.project_pre_worktree,
-        "branch": listing.detail.branch,
-        "first_turn_at": listing.detail.first_turn_at,
-        "last_turn_at": listing.detail.last_turn_at,
+        "branch": listing.session.branch,
+        "first_turn_at": listing.session.first_turn_at,
+        "last_turn_at": listing.session.last_turn_at,
         "turns": listing.session.turns,
         "watermark": listing.session.watermark,
-        "sidecar": listing.detail.sidecar,
-        "evicted": listing.detail.evicted,
+        "sidecar": listing.session.sidecar,
+        "evicted": listing.session.evicted,
         "title": listing.title,
     })
 }
