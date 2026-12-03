@@ -111,7 +111,9 @@ impl std::fmt::Display for Reason {
 }
 
 /// A scope resolved against what the archive actually holds.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// No `Default`: an empty one would filter nothing, so only [`resolve`] builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scoped {
     project: Option<String>,
     excluded_projects: Vec<String>,
@@ -180,8 +182,10 @@ impl Scoped {
 
     fn nothing(reason: Reason) -> Scoped {
         Scoped {
+            project: None,
+            excluded_projects: Vec::new(),
+            excluded_pre_worktree: Vec::new(),
             reason: Some(reason),
-            ..Scoped::default()
         }
     }
 }
