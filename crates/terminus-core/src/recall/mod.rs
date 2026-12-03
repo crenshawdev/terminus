@@ -15,6 +15,7 @@
 pub mod context;
 pub mod excerpt;
 pub mod get;
+pub mod listing;
 pub mod query;
 pub mod scope;
 pub mod search;
