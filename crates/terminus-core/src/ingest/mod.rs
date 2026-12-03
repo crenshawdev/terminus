@@ -90,6 +90,7 @@ pub struct Pass {
     /// tail row, or every row of a session flagged diverged.
     /// Counted where the read happens, so a pass that read more than the tail
     /// shows up in this number and not only in its timing.
+    #[cfg(feature = "testkit")]
     pub block_rows_read: usize,
 }
 
@@ -535,6 +536,7 @@ pub(crate) fn prepare(
         bytes_read: consumed as u64,
         turns_added: scan.turn_count(),
         watermark: existing.watermark + consumed as u64,
+        #[cfg(feature = "testkit")]
         block_rows_read: fetched.archive.rows_read,
     };
 

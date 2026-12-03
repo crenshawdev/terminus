@@ -239,6 +239,7 @@ pub(crate) struct AppendState {
     /// Every row's bytes in `block_no` order, only when asked for.
     pub every_row: Option<Vec<(i64, Vec<u8>)>>,
     /// Rows whose bytes were fetched.
+    #[cfg(feature = "testkit")]
     pub rows_read: usize,
 }
 
@@ -249,6 +250,7 @@ impl AppendState {
             hashes: Ok(Vec::new()),
             tail: None,
             every_row: None,
+            #[cfg(feature = "testkit")]
             rows_read: 0,
         }
     }
@@ -286,11 +288,13 @@ pub(crate) fn append_state(
                 .find(|(no, _, _)| *no == n)
                 .map(|(_, bytes, _)| bytes.clone())
         });
+        #[cfg(feature = "testkit")]
         let rows_read = rows.len();
         return Ok(AppendState {
             hashes,
             tail,
             every_row: Some(rows.into_iter().map(|(no, bytes, _)| (no, bytes)).collect()),
+            #[cfg(feature = "testkit")]
             rows_read,
         });
     }
@@ -313,6 +317,7 @@ pub(crate) fn append_state(
     };
     Ok(AppendState {
         hashes,
+        #[cfg(feature = "testkit")]
         rows_read: usize::from(tail.is_some()),
         tail,
         every_row: None,
