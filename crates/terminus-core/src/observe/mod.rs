@@ -30,12 +30,11 @@
 pub mod egress;
 pub mod mechanical;
 
-use std::collections::BTreeMap;
-
 use rusqlite::Connection;
 
 use crate::config::{visible, Config};
 use crate::error::Result;
+use crate::recall::scope::{self, Scope, Scoped};
 
 pub use mechanical::{observe, Mechanical};
 
@@ -91,23 +90,27 @@ impl Observed {
 
 /// Write one observation for every visible session that is final and has none.
 ///
-/// **Through `config::visible::sessions`, not straight off `session_meta`.**
-/// Exclusion is retroactive by design: a project excluded after its
-/// sessions were archived must stop being read, and this step reads a blob. The
-/// listing costs a few milliseconds on a real store, which is a price a
-/// background pass can pay and a prompt cannot.
+/// **One statement carries the exclusion, not a listing of every session.**
+/// Exclusion is retroactive by design: a project excluded after its sessions
+/// were archived must stop being read, and this step reads a blob. The
+/// statement is the same predicate every other reader writes, so a session it
+/// refuses costs no read. With the filesystem root excluded nothing is read at
+/// all.
 pub fn observe_new(conn: &Connection, config: &Config) -> Observed {
     let mut out = Observed::default();
 
-    let visible = match visible::sessions(conn, config) {
-        Ok(sessions) => sessions,
+    let scoped = match scope::resolve(conn, config, &Scope::Everything) {
+        Ok(scoped) => scoped,
         Err(e) => {
             out.notes
                 .push(format!("the sessions to observe could not be listed: {e}"));
             return out;
         }
     };
-    let mut pending = match pending(conn) {
+    if scoped.is_empty() {
+        return out;
+    }
+    let candidates = match pending(conn, &scoped) {
         Ok(pending) => pending,
         Err(e) => {
             out.notes
@@ -115,19 +118,6 @@ pub fn observe_new(conn: &Connection, config: &Config) -> Observed {
             return out;
         }
     };
-    if pending.is_empty() {
-        return out;
-    }
-
-    // Ingest order, because `visible::sessions` is ordered by `session_no`: the
-    // oldest unobserved session goes first, so a bounded pass makes the same
-    // progress every time rather than picking a different hundred each run.
-    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
-    for session in visible {
-        if let Some(session_id) = pending.remove(&session.session_key) {
-            candidates.push((session.session_key, session_id));
-        }
-    }
 
     out.over = candidates.len().saturating_sub(MAX_PER_PASS);
     for (session_key, session_id) in candidates.into_iter().take(MAX_PER_PASS) {
@@ -145,21 +135,29 @@ pub fn observe_new(conn: &Connection, config: &Config) -> Observed {
     out
 }
 
-/// The visible-agnostic half: final sessions carrying no observation yet.
-fn pending(conn: &Connection) -> Result<BTreeMap<String, Option<String>>> {
-    let mut statement = conn.prepare(
+/// Final sessions the scope allows that carry no observation yet, in ingest
+/// order.
+///
+/// The order is `session_no` because a bounded pass has to take the oldest
+/// unobserved sessions first every time, rather than a different hundred each
+/// run. The join to `sessions` keeps a meta row with no session out of it.
+fn pending(conn: &Connection, scoped: &Scoped) -> Result<Vec<(String, Option<String>)>> {
+    let mut sql = String::from(
         "SELECT m.session_key, m.session_id
            FROM session_meta m
+           JOIN sessions s ON s.session_key = m.session_key
            LEFT JOIN observations o ON o.session_key = m.session_key
           WHERE m.is_final = 1 AND o.session_key IS NULL",
-    )?;
-    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (key, id) = row?;
-        out.insert(key, id);
-    }
-    Ok(out)
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    scoped.push_filter(&mut sql, &mut params);
+    sql.push_str(" ORDER BY s.session_no");
+
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 /// One row, inserted and never overwritten.

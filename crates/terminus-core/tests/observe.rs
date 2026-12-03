@@ -453,6 +453,36 @@ fn an_excluded_project_gets_no_observation() {
     assert!(bench.rows().is_empty());
 }
 
+/// Excluding `/` reads nothing, a session with no project included. Under any
+/// other exclusion that session is still observed.
+#[test]
+fn excluding_the_root_observes_nothing_and_a_projectless_session_otherwise() {
+    let bench = pass_bench();
+    bench.transcript(IDLE, &ts("-10 hours"), "cargo test -p terminus-core");
+    assert_eq!(bench.pass().observations.written, 1);
+    bench
+        .conn()
+        .execute_batch(
+            "DELETE FROM observations;
+             UPDATE session_meta SET project = NULL, project_pre_worktree = NULL;",
+        )
+        .unwrap();
+
+    let config = |excluded: &str| {
+        terminus_core::config::Config::from_parts(
+            vec![bench.claude.clone()],
+            vec![excluded.to_owned()],
+        )
+    };
+    let root = observe::observe_new(&bench.conn(), &config("/"));
+    assert_eq!(root.written, 0, "{root:?}");
+    assert!(bench.rows().is_empty());
+
+    let other = observe::observe_new(&bench.conn(), &config("/somewhere/else"));
+    assert_eq!(other.written, 1, "{other:?}");
+    assert_eq!(bench.rows().len(), 1);
+}
+
 /// `regenerate` reads one blob per selected row, so an excluded project's stored
 /// observation is neither selected nor rewritten, and with nothing excluded the
 /// same call rewrites it.
