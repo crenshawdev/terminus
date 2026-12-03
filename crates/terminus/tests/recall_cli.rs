@@ -1269,6 +1269,42 @@ fn sessions_scopes_and_bounds_the_listing() {
     assert!(stderr(&out).contains("0 session(s)"), "{}", stderr(&out));
 }
 
+/// `--since` keeps a session by its last turn: the one that ran after the day
+/// is listed, the one that finished before it is not.
+#[test]
+fn sessions_since_lists_the_later_session_and_not_the_earlier() {
+    let bench = bench();
+    for (file, day) in [("early.jsonl", "2026-08-01"), ("late.jsonl", "2026-08-20")] {
+        let line = serde_json::json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "cwd": bench.root.join("dated").to_string_lossy(),
+            "sessionId": "44444444-4444-4444-8444-444444444444",
+            "type": "user",
+            "uuid": "dddddddd-0000-4000-8000-000000000001",
+            "timestamp": format!("{day}T10:00:00.000Z"),
+            "message": {"role": "user", "content": [{"type": "text", "text": "a prompt"}]},
+        });
+        let path = bench.work.join(file);
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let out = bench.run(&["ingest", path.to_str().unwrap()]);
+        assert!(out.status.success(), "ingest {file}: {}", stderr(&out));
+    }
+
+    let all = listing(&bench, &["--project", "*"]);
+    assert_eq!(all.len(), 2, "the premise: both archived: {all:?}");
+
+    let since = listing(&bench, &["--project", "*", "--since", "2026-08-10"]);
+    assert_eq!(since.len(), 1, "{since:?}");
+    assert!(
+        since[0]["session_key"]
+            .as_str()
+            .unwrap()
+            .ends_with("late.jsonl"),
+        "{since:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The redaction escape hatch: `--raw` on the commands that print a projection
 // ---------------------------------------------------------------------------
