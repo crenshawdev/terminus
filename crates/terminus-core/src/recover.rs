@@ -43,7 +43,6 @@
 //! session retention deleted.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::store::Store;
@@ -69,7 +68,6 @@ pub struct RemovedWatermark {
 pub struct Recovered {
     pub lowered: Vec<LoweredWatermark>,
     pub removed: Vec<RemovedWatermark>,
-    pub duration: Duration,
 }
 
 impl Recovered {
@@ -114,15 +112,9 @@ impl Recovered {
 /// The driver already holds the ingest lock when it gets here, and calls it
 /// before any transcript is read.
 pub fn recover(data_dir: &Path) -> Result<(Store, Recovered)> {
-    let started = Instant::now();
     let mut store = crate::reindex::up_to_date(Store::open(data_dir)?)?;
     let (lowered, removed) = sweep_watermarks(&mut store)?;
-    let report = Recovered {
-        lowered,
-        removed,
-        duration: started.elapsed(),
-    };
-    Ok((store, report))
+    Ok((store, Recovered { lowered, removed }))
 }
 
 /// Reconcile `watermarks` against what the committed blobs actually hold.
