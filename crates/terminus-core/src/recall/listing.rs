@@ -75,3 +75,45 @@ pub fn sessions(conn: &Connection, scoped: &Scoped) -> Result<Vec<Session>> {
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(Into::into)
 }
+
+/// One stored observation row, as the table holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub session_key: String,
+    pub session_id: Option<String>,
+    pub generated_at: Option<String>,
+    /// The mechanical facts, a JSON document in a TEXT column.
+    pub mechanical: Option<String>,
+}
+
+/// The observations of the sessions `scoped` allows, in ingest order.
+///
+/// Driven by `sessions`, so an observation whose session has no `sessions` row
+/// is not listed whatever the table holds.
+pub fn observations(conn: &Connection, scoped: &Scoped) -> Result<Vec<Observation>> {
+    if scoped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT o.session_key, o.session_id, o.generated_at, o.mechanical
+         FROM observations o
+         JOIN sessions s ON s.session_key = o.session_key
+         LEFT JOIN session_meta m ON m.session_key = s.session_key
+         WHERE 1 = 1",
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    scoped.push_filter(&mut sql, &mut params);
+    sql.push_str(" ORDER BY s.session_no");
+
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        Ok(Observation {
+            session_key: r.get(0)?,
+            session_id: r.get(1)?,
+            generated_at: r.get(2)?,
+            mechanical: r.get(3)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}

@@ -7,21 +7,18 @@
 //! connection: the row was written by the ingest pass off the parser, and this
 //! command reads it back.
 //!
-//! **Listed through `config::visible`, never straight off the table.**
+//! **Listed through `recall::listing`, never straight off the table.**
 //! Exclusion is retroactive and the observations table is keyed on a
 //! session, so a read path that selected from `observations` alone would list a
 //! session whose project was excluded after it was archived - which is exactly
-//! the half claude-mem gets wrong. The visible listing is the outer loop here
-//! and the table is looked up inside it, so a session the gate does not return
-//! cannot appear whatever the table holds.
-
-use std::collections::BTreeMap;
+//! the half claude-mem gets wrong. The core statement joins the table to its
+//! session and carries the scope and the exclusions, so a session the predicate
+//! refuses cannot appear whatever the table holds.
 
 use serde_json::Value;
-use terminus_core::config::visible;
 use terminus_core::ingest::{lock, Attempt};
 use terminus_core::observe::{self, Regenerated};
-use terminus_core::recall::scope;
+use terminus_core::recall::{listing, scope};
 use terminus_core::Store;
 
 use super::json::Document;
@@ -55,42 +52,10 @@ fn list(args: List) -> Result<(), Failure> {
         return read::empty(empty_listing(), &reason.to_string(), args.json);
     }
 
-    let mut stored: BTreeMap<String, Row> = {
-        let mut statement = op(conn.prepare(
-            "SELECT session_key, session_id, generated_at, mechanical FROM observations",
-        ))?;
-        let rows = op(statement.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Row {
-                    session_key: r.get(0)?,
-                    session_id: r.get(1)?,
-                    generated_at: r.get(2)?,
-                    mechanical: r.get(3)?,
-                },
-            ))
-        }))?;
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let (key, row) = op(row)?;
-            out.insert(key, row);
-        }
-        out
-    };
-
-    // The visible listing is the outer loop: ingest order, exclusion already
-    // applied, and a row whose session the gate did not return is never reached.
-    let mut listed: Vec<Row> = Vec::new();
-    for session in visible::sessions(conn, config)? {
-        if let Some(wanted) = scoped.project() {
-            if session.project.as_deref() != Some(wanted) {
-                continue;
-            }
-        }
-        if let Some(row) = stored.remove(&session.session_key) {
-            listed.push(row);
-        }
-    }
+    let listed: Vec<Row> = listing::observations(conn, &scoped)?
+        .into_iter()
+        .map(Row::from)
+        .collect();
 
     if args.json {
         document(&listed.iter().map(Row::to_value).collect::<Vec<_>>()).emit();
@@ -206,6 +171,17 @@ struct Row {
     mechanical: Option<String>,
 }
 
+impl From<listing::Observation> for Row {
+    fn from(row: listing::Observation) -> Row {
+        Row {
+            session_key: row.session_key,
+            session_id: row.session_id,
+            generated_at: row.generated_at,
+            mechanical: row.mechanical,
+        }
+    }
+}
+
 impl Row {
     fn to_value(&self) -> Value {
         serde_json::json!({
@@ -276,11 +252,6 @@ fn nested(stored: Option<&str>) -> Value {
         None => Value::Null,
         Some(text) => serde_json::from_str(text).unwrap_or_else(|_| Value::from(text)),
     }
-}
-
-/// A store error is operational (exit 1), never misuse.
-fn op<T, E: std::fmt::Display>(result: std::result::Result<T, E>) -> Result<T, Failure> {
-    result.map_err(|e| Failure::Operational(e.to_string()))
 }
 
 fn text(value: &Value) -> Option<&str> {
