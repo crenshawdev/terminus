@@ -73,6 +73,7 @@ use super::decision::{self, Candidate, Decision, Injected};
 use super::state::{Reason, State, Suppressed};
 use super::{compaction, Payload};
 use crate::config::Config;
+use crate::error::Result;
 use crate::index::entity::{self, normalize_path};
 use crate::observe::egress::Redaction;
 use crate::recall::search::{self, Request};
@@ -515,42 +516,38 @@ fn selected(
         decision.dropped = dropped.iter().copied().collect();
     }
 
-    let request = Request::new(query_of(prompt, Some(cwd)), Scope::Directory(cwd.into()))
-        .limit(if dropped.is_some() {
-            thresholds.compacted_ranked
-        } else {
-            thresholds.ranked
-        })
-        .candidates(candidates)
-        .excerpts(false);
-    // The scope is the payload's `cwd` and `search::run` resolves it,
-    // which is also where an excluded project becomes an empty result.
-    let response = match search::run(conn, config, &request) {
-        Ok(response) => response.hits,
-        // Not a `?`: the flag may have just been consumed, and losing that
-        // write would offer the same compaction's turns again on the next
-        // prompt.
-        Err(_) => Vec::new(),
-    };
+    // Not a `?`: a failed search injects nothing and the state is still saved,
+    // because `owed` may just have consumed the compaction flag and losing that
+    // write would offer the same compaction's turns again on the next prompt.
+    let selection = select(
+        conn,
+        config,
+        prompt,
+        cwd,
+        candidates,
+        thresholds,
+        dropped.as_ref(),
+        None,
+        |hit| match refusal(&state, hit, current.as_deref(), dropped.as_ref()) {
+            Some(reason) => {
+                state.record_suppressed(hit.turn_id, reason);
+                decision.suppressed.push(Suppressed {
+                    turn_id: hit.turn_id,
+                    reason,
+                });
+                true
+            }
+            None => false,
+        },
+    )
+    .unwrap_or_default();
 
     // Every hit the ranked window returned, before the threshold judges any of
     // them: a decision that logged only what fired could never say what was
     // there to fire on, which is the whole of what a replay re-scores.
-    decision.candidates = response.iter().map(scored).collect();
-
-    let threshold = eligible(response, thresholds);
-    // Tool results out, after the threshold so no rank is renumbered and before
-    // the cap so a tool result never spends a slot.
-    let quoted = quotable(threshold);
-    let pooled = within(quoted, dropped.as_ref());
-    let mut hits = surviving(
-        &mut state,
-        pooled,
-        current.as_deref(),
-        dropped.as_ref(),
-        &mut decision.suppressed,
-        thresholds.max_turns,
-    );
+    decision.candidates = selection.ranked.iter().map(scored).collect();
+    let query = selection.query;
+    let mut hits = selection.hits;
 
     // Now, and only now, is a session worth decompressing - and only for the
     // turns that survived both the threshold and the suppressions, since a
@@ -581,7 +578,7 @@ fn selected(
         // search, context and get render unchanged.
         match excerpt::attach_scrubbed(
             conn,
-            &request.query,
+            &query,
             &mut hits,
             &Redaction::of(config),
             super::neutralize,
@@ -642,6 +639,77 @@ fn watermark(conn: &Connection) -> Option<i64> {
         .flatten()
 }
 
+/// What [`select`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    /// The hits the ranked window returned, before the threshold judged any.
+    pub(crate) ranked: Vec<Hit>,
+    /// The query the request was built from.
+    pub(crate) query: Query,
+    /// The turns that pass the threshold and are not refused, at most
+    /// [`Thresholds::max_turns`] of them.
+    pub(crate) hits: Vec<Hit>,
+}
+
+/// The one place a prompt's turns are chosen: the arm the hook calls and
+/// `terminus replay` both go through here.
+///
+/// Searches the project of `cwd` with the candidates, then walks the ranked
+/// hits through the threshold, [`quotable`] and the compaction pool, and keeps
+/// each one `refused` does not refuse until [`Thresholds::max_turns`] are kept.
+/// Once the cap is full no further hit is asked about. The refusals come before
+/// the cap, so a refused turn spends no slot and a later turn can take it.
+///
+/// `refused` is asked hit by hit, in ranked order: the hook answers from the
+/// session's state and records each refusal as it goes, and replay answers from
+/// what the decision recorded. `before_turn_id` is the exclusive bound a replay
+/// puts on the search, and `None` for the hook. A failed search is the caller's
+/// to decide.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select(
+    conn: &Connection,
+    config: &Config,
+    prompt: &str,
+    cwd: &str,
+    candidates: Vec<Query>,
+    thresholds: &Thresholds,
+    dropped: Option<&BTreeSet<i64>>,
+    before_turn_id: Option<i64>,
+    mut refused: impl FnMut(&Hit) -> bool,
+) -> Result<Selection> {
+    let request = Request::new(query_of(prompt, Some(cwd)), Scope::Directory(cwd.into()))
+        .limit(if dropped.is_some() {
+            thresholds.compacted_ranked
+        } else {
+            thresholds.ranked
+        })
+        .candidates(candidates)
+        .excerpts(false)
+        .before_turn_id(before_turn_id);
+    // The scope is `cwd` and `search::run` resolves it, which is also where an
+    // excluded project becomes an empty result.
+    let ranked = search::run(conn, config, &request)?.hits;
+
+    // Tool results out, after the threshold so no rank is renumbered and before
+    // the cap so a tool result never spends a slot. The pool is applied after
+    // the threshold for the same reason.
+    let pooled = within(quotable(eligible(ranked.clone(), thresholds)), dropped);
+    let mut hits: Vec<Hit> = Vec::new();
+    for hit in pooled {
+        if hits.len() >= thresholds.max_turns {
+            break;
+        }
+        if !refused(&hit) {
+            hits.push(hit);
+        }
+    }
+    Ok(Selection {
+        ranked,
+        query: request.query,
+        hits,
+    })
+}
+
 /// The firing threshold, applied over the ranked order.
 ///
 /// The rank is the position in that order and nothing else - `recall::search`'s
@@ -649,7 +717,7 @@ fn watermark(conn: &Connection) -> Option<i64> {
 /// which turns were in the top three.
 ///
 /// **The cap is not applied here.** The suppressions run between the two
-/// (see [`surviving`]), so that a turn this session has already been given does
+/// (see [`select`]), so that a turn this session has already been given does
 /// not consume one of the three slots on its way to being refused.
 ///
 /// Public because `terminus replay` applies exactly this judgement to the hits
@@ -691,7 +759,7 @@ pub fn quotable(hits: Vec<Hit>) -> Vec<Hit> {
 /// The eligible turns that are actually injected, once `refused` is taken out
 /// and the cap applied.
 ///
-/// The live path reaches the same answer through [`surviving`], which derives
+/// The live path reaches the same answer through [`select`], which derives
 /// its refusals from the session's [`State`] file as it goes. `terminus replay`
 /// cannot: those files are one session's disposable scratch, deleted or stale
 /// long before a replay runs, and re-deriving a refusal would attribute
@@ -750,46 +818,13 @@ pub fn within(hits: Vec<Hit>, dropped: Option<&BTreeSet<i64>>) -> Vec<Hit> {
         .collect()
 }
 
-/// The turns that pass the suppressions, capped at [`MAX_TURNS`], recording
-/// every refusal in `state`.
+/// Why this turn may not be injected, or `None` if it may.
 ///
 /// The reasons are checked in the order `state::Reason` declares them and the
 /// first one that answers is the one recorded: they can overlap - the brief's
 /// own session can be the one the user is looking at after a resume - and a
 /// turn refused twice for two reasons would say no more than a turn refused
-/// once. `recorded` collects THIS prompt's refusals for the decision record.
-/// The session state file keeps its own list and is not the same thing: that
-/// one is cumulative across the session and capped at a hundred, so reading it
-/// back would attribute another prompt's refusals to this one and silently drop
-/// the oldest.
-fn surviving(
-    state: &mut State,
-    hits: Vec<Hit>,
-    current: Option<&str>,
-    dropped: Option<&BTreeSet<i64>>,
-    recorded: &mut Vec<Suppressed>,
-    max_turns: usize,
-) -> Vec<Hit> {
-    let mut out: Vec<Hit> = Vec::new();
-    for hit in hits {
-        match refusal(state, &hit, current, dropped) {
-            Some(reason) => {
-                state.record_suppressed(hit.turn_id, reason);
-                recorded.push(Suppressed {
-                    turn_id: hit.turn_id,
-                    reason,
-                });
-            }
-            None => out.push(hit),
-        }
-        if out.len() == max_turns {
-            break;
-        }
-    }
-    out
-}
-
-/// Why this turn may not be injected, or `None` if it may.
+/// once.
 ///
 /// "Visible in this session" means in this session AND not known to have fallen
 /// out of the model's context. Without that second half the suppressions would
@@ -1112,7 +1147,7 @@ mod tests {
     }
 
     /// The cap falls after the refusals, so a refused turn does not spend a
-    /// slot - the property [`surviving`] holds on the live path.
+    /// slot - the property [`select`] holds on the live path.
     #[test]
     fn a_refused_turn_does_not_spend_one_of_the_slots() {
         let admitted: Vec<Hit> = (1..=5).map(|n| hit(n, 1)).collect();
