@@ -446,7 +446,8 @@ fn day(ts: &str) -> &str {
 /// what a prompt logs there: it renders at the config's budget too, because the
 /// turns the session remembers as injected are the ones the render showed, and
 /// the state this leaves is the state the hook leaves.
-pub fn select(data_dir: &Path, config: &Config, payload: &Payload) -> Fired {
+#[cfg(feature = "testkit")]
+pub fn would_fire(data_dir: &Path, config: &Config, payload: &Payload) -> Fired {
     let mut decision = Decision::opened(
         payload.session_id,
         payload.cwd,
@@ -463,7 +464,8 @@ pub fn select(data_dir: &Path, config: &Config, payload: &Payload) -> Fired {
     .unwrap_or_default()
 }
 
-/// [`select`]'s body, written in the `?` its every step wants.
+/// The body behind `would_fire` and [`user_prompt_submit`], written in the `?`
+/// its every step wants.
 ///
 /// `decision` is filled as the decision is taken rather than reconstructed
 /// afterwards: every `?` below is an exit that injected nothing, and what makes

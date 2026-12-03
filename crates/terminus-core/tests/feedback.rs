@@ -1442,7 +1442,7 @@ fn replay_never_credits_a_tool_result_the_hook_refuses() {
     );
     bench.pass();
 
-    let live = prompt::select(
+    let live = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &Payload {
@@ -1464,7 +1464,7 @@ fn replay_never_credits_a_tool_result_the_hook_refuses() {
 ///
 /// One Read naming the file, replayed at the default budget and at 200, with
 /// the budget loaded from `terminus.toml` the way the binary loads it. Each
-/// replay matches what `prompt::select` gives under the same config.
+/// replay matches what `prompt::would_fire` gives under the same config.
 #[test]
 fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
     let bench = bench();
@@ -1518,7 +1518,7 @@ fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
 
     let store = Store::open_read_only(&bench.data_dir).unwrap();
     for (config, expected) in [(Config::default(), 1), (small, 0)] {
-        let live = prompt::select(
+        let live = prompt::would_fire(
             &bench.data_dir,
             &config,
             &Payload {

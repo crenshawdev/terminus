@@ -114,7 +114,7 @@ impl Bench {
 
     /// The turns one prompt fires on, at the default config.
     fn fired(&self, cwd: &str, prompt: &str) -> prompt::Fired {
-        prompt::select(
+        prompt::would_fire(
             &self.data_dir,
             &Config::default(),
             &self.payload(cwd, prompt),
@@ -489,7 +489,7 @@ fn a_read_result_is_never_injected_but_the_read_still_fires() {
         "the Read tool-call turn was not injected: {text}"
     );
 
-    let fired = prompt::select(
+    let fired = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &bench.payload_of("33333333-0000-4000-8000-000000000002", &cwd, raw),
@@ -578,7 +578,7 @@ fn assert_reads_cover(bench: &Bench, fired: &prompt::Fired) {
 
 /// The ranked hits one prompt's candidates return, with no threshold applied.
 ///
-/// The test's own copy of what `select` runs, so an assertion can be made about
+/// The test's own copy of what `would_fire` runs, so an assertion can be made about
 /// where a turn RANKED as well as about whether it fired.
 fn ranked(
     bench: &Bench,
@@ -712,7 +712,7 @@ fn the_injected_text_names_the_turn_and_the_day_and_repeats_itself() {
 
     let text = prompt::user_prompt_submit(&bench.data_dir, &Config::default(), &payload)
         .expect("the prompt names a path the archive stored");
-    let fired = prompt::select(
+    let fired = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &bench.payload_of("11111111-0000-4000-8000-000000000002", &cwd, &raw),

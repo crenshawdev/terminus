@@ -326,7 +326,7 @@ fn archive_a_prompt_target(bench: &Bench) -> (String, String) {
 /// session it is asked under has already been given, and every call here asks
 /// the same question of the same turn.
 fn injected(bench: &Bench, config: &Config, session: &str, cwd: &str, prompt: &str) -> String {
-    let fired = prompt::select(
+    let fired = prompt::would_fire(
         &bench.data_dir,
         config,
         &Payload {
