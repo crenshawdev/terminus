@@ -453,6 +453,38 @@ fn an_excluded_project_gets_no_observation() {
     assert!(bench.rows().is_empty());
 }
 
+/// `regenerate` reads one blob per selected row, so an excluded project's stored
+/// observation is neither selected nor rewritten, and with nothing excluded the
+/// same call rewrites it.
+#[test]
+fn regenerate_leaves_an_excluded_projects_observation_alone() {
+    const MARKER: &str = "marker, not facts";
+    let bench = pass_bench();
+    bench.transcript(IDLE, &ts("-10 hours"), "cargo test -p terminus-core");
+    assert_eq!(bench.pass().observations.written, 1);
+    bench
+        .conn()
+        .execute("UPDATE observations SET mechanical = ?1", [MARKER])
+        .unwrap();
+
+    let selector = observe::Selector::default();
+    let project = bench
+        .root
+        .join("project-alpha")
+        .to_string_lossy()
+        .into_owned();
+    let excluded =
+        terminus_core::config::Config::from_parts(vec![bench.claude.clone()], vec![project]);
+    let skipped = observe::regenerate(&bench.conn(), &excluded, &selector).unwrap();
+    assert_eq!((skipped.selected, skipped.rewritten), (0, 0), "{skipped:?}");
+    assert_eq!(bench.rows()[0].2.as_deref(), Some(MARKER));
+
+    let open = terminus_core::config::Config::from_parts(vec![bench.claude.clone()], Vec::new());
+    let rebuilt = observe::regenerate(&bench.conn(), &open, &selector).unwrap();
+    assert_eq!((rebuilt.selected, rebuilt.rewritten), (1, 1), "{rebuilt:?}");
+    assert_ne!(bench.rows()[0].2.as_deref(), Some(MARKER));
+}
+
 /// More newly finalized sessions than one pass may observe: the pass writes
 /// the bound's worth, and the line naming the rest goes under `notes` with
 /// `error` left null, because nothing failed (#96).
