@@ -2704,3 +2704,16 @@ fn the_pages_the_brief_reads_do_not_follow_the_size_of_the_store() {
         "without its indexes the large store reads {unindexed} pages"
     );
 }
+
+/// With the filesystem root excluded no brief renders, though the project has
+/// archived sessions and renders one under the default config.
+#[test]
+fn no_brief_renders_with_the_root_excluded() {
+    let bench = bench();
+    bench.archive(&EARLY);
+    bench.archive(&LATE);
+    assert!(bench.brief(LATE.project).is_some(), "the control");
+
+    let config = Config::from_parts(Vec::new(), vec!["/".to_owned()]);
+    assert_eq!(bench.brief_with(LATE.project, &config), None);
+}
