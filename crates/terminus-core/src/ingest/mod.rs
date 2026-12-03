@@ -90,6 +90,7 @@ pub struct Pass {
     /// tail row, or every row of a session flagged diverged.
     /// Counted where the read happens, so a pass that read more than the tail
     /// shows up in this number and not only in its timing.
+    #[cfg(feature = "testkit")]
     pub block_rows_read: usize,
 }
 
@@ -535,6 +536,7 @@ pub(crate) fn prepare(
         bytes_read: consumed as u64,
         turns_added: scan.turn_count(),
         watermark: existing.watermark + consumed as u64,
+        #[cfg(feature = "testkit")]
         block_rows_read: fetched.archive.rows_read,
     };
 
@@ -855,32 +857,28 @@ pub mod fault {
 
     /// Panic if this is the transcript a test armed. Inert without the feature,
     /// and inert on every other name.
-    #[cfg(feature = "testkit")]
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
     pub fn panic_preparing(path: &std::path::Path) {
+        #[cfg(feature = "testkit")]
         if path.file_name().is_some_and(|name| name == PANIC_PREPARING) {
             panic!("fault: preparing {} panicked on purpose", path.display());
         }
     }
 
-    #[cfg(not(feature = "testkit"))]
-    #[inline(always)]
-    pub fn panic_preparing(_path: &std::path::Path) {}
-
     /// Stall the walk once `committed` files have committed, if a kill is aimed
     /// there. Inert without the count, and inert without [`AT`].
-    #[cfg(feature = "testkit")]
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
     pub fn stall_after_files(committed: usize) {
-        let aimed: Option<usize> = std::env::var(AFTER_FILES_COUNT)
-            .ok()
-            .and_then(|v| v.parse().ok());
-        if aimed == Some(committed) {
-            stall(AFTER_FILES);
+        #[cfg(feature = "testkit")]
+        {
+            let aimed: Option<usize> = std::env::var(AFTER_FILES_COUNT)
+                .ok()
+                .and_then(|v| v.parse().ok());
+            if aimed == Some(committed) {
+                stall(AFTER_FILES);
+            }
         }
     }
-
-    #[cfg(not(feature = "testkit"))]
-    #[inline(always)]
-    pub fn stall_after_files(_committed: usize) {}
 
     /// A file inside the data directory holding a file count. The tree pass
     /// fails its walk once it has walked that many transcripts, which is how "a
@@ -892,18 +890,15 @@ pub mod fault {
     pub const PASS_FAIL_AFTER_FILE: &str = "FAULT_PASS_FAIL_AFTER";
 
     /// How many files the pass may walk before it fails, if a fault is armed.
-    #[cfg(feature = "testkit")]
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
     pub fn pass_fails_after(data_dir: &std::path::Path) -> Option<usize> {
-        std::fs::read_to_string(data_dir.join(PASS_FAIL_AFTER_FILE))
-            .ok()?
-            .trim()
-            .parse()
+        #[cfg(feature = "testkit")]
+        if let Some(after) = std::fs::read_to_string(data_dir.join(PASS_FAIL_AFTER_FILE))
             .ok()
-    }
-
-    #[cfg(not(feature = "testkit"))]
-    #[inline(always)]
-    pub fn pass_fails_after(_data_dir: &std::path::Path) -> Option<usize> {
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return Some(after);
+        }
         None
     }
 
@@ -928,29 +923,24 @@ pub mod fault {
     #[cfg(feature = "testkit")]
     const STALL: std::time::Duration = std::time::Duration::from_secs(30);
 
-    #[cfg(feature = "testkit")]
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
     pub fn stall(point: &str) {
-        if std::env::var(AT).ok().as_deref() != Some(point) {
-            return;
+        #[cfg(feature = "testkit")]
+        if std::env::var(AT).ok().as_deref() == Some(point) {
+            if let Ok(path) = std::env::var(READY) {
+                let _ = std::fs::write(path, point.as_bytes());
+            }
+            std::thread::sleep(STALL);
         }
-        if let Ok(path) = std::env::var(READY) {
-            let _ = std::fs::write(path, point.as_bytes());
-        }
-        std::thread::sleep(STALL);
     }
 
-    #[cfg(not(feature = "testkit"))]
-    #[inline(always)]
-    pub fn stall(_point: &str) {}
-
-    #[cfg(feature = "testkit")]
+    // The early `true` is the testkit build's; without it the body is just `false`.
+    #[allow(clippy::needless_bool)]
     pub fn split_watermark() -> bool {
-        std::env::var_os(SPLIT).is_some_and(|v| !v.is_empty())
-    }
-
-    #[cfg(not(feature = "testkit"))]
-    #[inline(always)]
-    pub fn split_watermark() -> bool {
+        #[cfg(feature = "testkit")]
+        if std::env::var_os(SPLIT).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
         false
     }
 }
