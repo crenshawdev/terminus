@@ -115,28 +115,6 @@ pub fn session_start(data_dir: &Path, config: &Config, payload: &Payload) -> Opt
     Some(brief.text)
 }
 
-/// What the brief [`session_start`] would render read from the archive: the
-/// block rows fetched and blocks decompressed for the two turns it quotes.
-/// Renders the same brief, writes no state and emits nothing, so the
-/// hook's output stays exactly what it was. Test support only.
-#[cfg(feature = "testkit")]
-pub fn session_start_reads(
-    data_dir: &Path,
-    config: &Config,
-    payload: &Payload,
-) -> Option<excerpt::Reads> {
-    let store = open_filled(data_dir)?;
-    let scoped = scoped(store.conn(), config, payload)?;
-    let brief = render(
-        store.conn(),
-        &scoped,
-        config.brief_chars(),
-        &Redaction::of(config),
-        payload.cwd.and_then(checked_out_branch).as_deref(),
-    )?;
-    Some(brief.reads)
-}
-
 /// How many pages the brief's one connection read in to render what
 /// [`session_start`] would: the open, the `meta` check, the scope's pair read, the
 /// pick, the list, the located row, the block read and the counts. Renders the
@@ -314,9 +292,6 @@ struct Brief {
     text: String,
     /// The turns quoted in [`Brief::text`], after the budget had its say.
     turns: Vec<i64>,
-    /// What reading the quoted turns cost. Never rendered.
-    #[cfg_attr(not(feature = "testkit"), allow(dead_code))]
-    reads: excerpt::Reads,
 }
 
 /// The brief's blocks, in order, joined by a blank line, inside `budget`.
@@ -355,7 +330,7 @@ fn render(
     let budget = framed
         .checked_sub(super::frame_cost(DESCRIPTION))
         .filter(|&room| room > chars(excerpt::ELISION))?;
-    let (continuity, reads) = last_session(conn, scoped, redaction, branch);
+    let continuity = last_session(conn, scoped, redaction, branch);
     let pointer = index_pointer(conn, scoped);
     if continuity.is_none() && pointer.is_none() {
         return None;
@@ -368,7 +343,6 @@ fn render(
         return Some(Brief {
             turns: quoted(continuity.as_ref()),
             text: super::frame(DESCRIPTION, &full, framed)?,
-            reads,
         });
     }
 
@@ -378,7 +352,6 @@ fn render(
         return Some(Brief {
             turns: quoted(continuity.as_ref()),
             text: super::frame(DESCRIPTION, &full, framed)?,
-            reads,
         });
     }
 
@@ -390,7 +363,6 @@ fn render(
         return Some(Brief {
             turns: quoted(continuity.as_ref()),
             text: super::frame(DESCRIPTION, &full, framed)?,
-            reads,
         });
     }
 
@@ -416,7 +388,6 @@ fn render(
             &assemble(cut.as_ref(), None, pointer.as_deref()),
             framed,
         )?,
-        reads,
     })
 }
 
@@ -615,35 +586,31 @@ struct LastSession {
 }
 
 /// The continuity blocks: which session was last here, when it ended, on
-/// what branch, what it was asked, what it said and what it edited, with what
-/// reading those turns cost.
+/// what branch, what it was asked, what it said and what it edited.
 fn last_session(
     conn: &Connection,
     scoped: &Scoped,
     redaction: &Redaction,
     branch: Option<&str>,
-) -> (Option<Continuity>, excerpt::Reads) {
-    let Some(pick) = pick_session(conn, scoped, branch).ok().flatten() else {
-        return (None, excerpt::Reads::default());
-    };
+) -> Option<Continuity> {
+    let pick = pick_session(conn, scoped, branch).ok().flatten()?;
     let row = &pick.row;
     let head = head(scoped, row, pick.later.as_ref());
     let located = located(conn, &row.session_key);
-    let (prompts, reply, reads) = last_exchange(
+    let (prompts, reply) = last_exchange(
         conn,
         &row.session_key,
         located.prompts,
         located.reply,
         redaction,
     );
-    let continuity = Continuity {
+    Some(Continuity {
         session_key: row.session_key.clone(),
         head,
         prompts,
         reply,
         edited: edited_files(&located.files, redaction),
-    };
-    (Some(continuity), reads)
+    })
 }
 
 /// The head line, and a second line when a later session exists on another
@@ -992,8 +959,7 @@ fn located(conn: &Connection, session_key: &str) -> Located {
 ///
 /// **One read for all of them, of only the rows they cover.** Every turn is
 /// in the same session, so one read fetches and decompresses each block row the
-/// turns cover once, on the path with the tightest budget in the product. What
-/// it cost comes back beside the quotes.
+/// turns cover once, on the path with the tightest budget in the product.
 ///
 /// The text is cut through [`excerpt::of_record_with`] under the caller's
 /// redaction, which is the same projection under the same filter that ingest
@@ -1008,11 +974,10 @@ fn last_exchange(
     prompts: Vec<Locator>,
     reply: Option<Locator>,
     redaction: &Redaction,
-) -> (Vec<Quote>, Option<Quote>, excerpt::Reads) {
-    let mut reads = excerpt::Reads::default();
+) -> (Vec<Quote>, Option<Quote>) {
     let prompts = prompts_to_read(prompts);
     if prompts.is_empty() && reply.is_none() {
-        return (Vec::new(), None, reads);
+        return (Vec::new(), None);
     }
 
     let wanted: Vec<(u64, u64)> = prompts
@@ -1021,9 +986,8 @@ fn last_exchange(
         .map(|&(_, offset, len)| (offset as u64, len as u64))
         .collect();
     let Some(read) = archive::ranges(conn, session_key, &wanted).ok().flatten() else {
-        return (Vec::new(), None, reads);
+        return (Vec::new(), None);
     };
-    reads.add(&read);
 
     let query = Query::parse("");
     let mut bytes = read.bytes.into_iter();
@@ -1038,7 +1002,7 @@ fn last_exchange(
     };
     let prompts: Vec<Quote> = prompts.iter().filter_map(&mut cut).collect();
     let reply = reply.as_ref().and_then(&mut cut);
-    (worth_quoting(prompts), reply, reads)
+    (worth_quoting(prompts), reply)
 }
 
 /// The most prompt bytes one brief reads, so a run of huge pastes can't eat the

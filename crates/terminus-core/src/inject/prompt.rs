@@ -188,16 +188,12 @@ impl Thresholds {
     }
 }
 
-/// The turns one prompt fired on, and what reading them cost.
+/// The turns one prompt fired on.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Fired {
     /// At most [`MAX_TURNS`], in the ranked order. Empty is the ordinary
     /// answer.
     pub hits: Vec<Hit>,
-    /// Block rows fetched and blocks decompressed to produce them. An
-    /// instrument, not an answer: a prompt that fires on nothing must read
-    /// none, and that is a claim about a number.
-    pub reads: excerpt::Reads,
 }
 
 /// Render the injection for one `UserPromptSubmit`, or nothing.
@@ -584,7 +580,7 @@ fn selected(
             &Redaction::of(config),
             super::neutralize,
         ) {
-            Ok(reads) => {
+            Ok(_) => {
                 let text = render(&hits, budget(config), decision);
                 // What the render showed with text and nothing else: a turn
                 // shown as the mark alone is not in `decision.injected`, and a
@@ -592,7 +588,7 @@ fn selected(
                 for shown in &decision.injected {
                     state.record_injected(shown.turn_id);
                 }
-                Some((Fired { hits, reads }, text))
+                Some((Fired { hits }, text))
             }
             // The excerpt is what makes an injection worth reading, so a blob
             // that will not open is silence rather than a line of turn ids -

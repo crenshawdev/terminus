@@ -16,6 +16,7 @@ use rusqlite::Connection;
 use terminus_core::config::Config;
 use terminus_core::inject::{self, prompt, Payload};
 use terminus_core::recall::EntityMatch;
+use terminus_core::store::archive::read_log::{self, Totals};
 use terminus_core::store::DB_FILE_NAME;
 use terminus_core::{ingest, testkit};
 
@@ -119,6 +120,15 @@ impl Bench {
             &Config::default(),
             &self.payload(cwd, prompt),
         )
+    }
+
+    /// [`Bench::fired`], with how far the read log's totals for this store moved
+    /// across it.
+    fn fired_reading(&self, cwd: &str, prompt: &str) -> (prompt::Fired, Totals) {
+        let conn = self.conn();
+        let before = read_log::totals(&conn);
+        let fired = self.fired(cwd, prompt);
+        (fired, read_log::totals(&conn).since(before))
     }
 
     /// Archive one session of hand-written records through the ordinary ingest
@@ -372,7 +382,7 @@ fn a_prompt_naming_a_stored_path_fires_on_the_turn_that_stored_it() {
     let bench = bench();
     let cwd = bench.project();
 
-    let fired = bench.fired(&cwd, &format!("what changed in {RELATIVE}"));
+    let (fired, read) = bench.fired_reading(&cwd, &format!("what changed in {RELATIVE}"));
     assert_eq!(fired.hits.len(), 1, "{fired:?}");
     assert_eq!(
         tool_of(&bench.conn(), fired.hits[0].turn_id).as_deref(),
@@ -384,12 +394,12 @@ fn a_prompt_naming_a_stored_path_fires_on_the_turn_that_stored_it() {
         !fired.hits[0].excerpt.is_empty(),
         "a turn injected with no text under it says nothing"
     );
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 
     // The same prompt with the path taken out of it fires on nothing.
-    let silent = bench.fired(&cwd, "what changed");
+    let (silent, read) = bench.fired_reading(&cwd, "what changed");
     assert!(silent.hits.is_empty(), "{silent:?}");
-    assert_eq!(silent.reads, Default::default());
+    assert_eq!(read, Default::default());
 }
 
 /// At the library seam, a file Claude read is never handed back as the file's
@@ -518,13 +528,12 @@ fn a_free_text_only_match_fires_on_nothing_and_reads_no_block() {
     );
 
     let raw = "is widgetFactory still the one we settled on";
-    let fired = bench.fired(&cwd, raw);
+    let (fired, read) = bench.fired_reading(&cwd, raw);
     assert!(fired.hits.is_empty(), "{fired:?}");
     assert_eq!(
-        fired.reads,
+        read,
         Default::default(),
-        "a prompt that injected nothing read a block: {:?}",
-        fired.reads
+        "a prompt that injected nothing read a block: {read:?}"
     );
 
     // The falsifying half: the search really does return that turn, so what
@@ -557,23 +566,19 @@ fn at_most_three_turns_are_ever_injected() {
         "fewer than four turns qualify, so a cap of three proves nothing: {qualified:?}"
     );
 
-    let fired = bench.fired(&cwd, raw);
+    let (fired, read) = bench.fired_reading(&cwd, raw);
     assert_eq!(fired.hits.len(), prompt::MAX_TURNS, "{fired:?}");
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 }
 
 /// The fired turns' reads fetched exactly the block rows those turns cover,
 /// and decompressed each of them once.
-fn assert_reads_cover(bench: &Bench, fired: &prompt::Fired) {
+fn assert_reads_cover(bench: &Bench, fired: &prompt::Fired, read: Totals) {
     let ids: Vec<i64> = fired.hits.iter().map(|hit| hit.turn_id).collect();
     let covered = testkit::covered_blocks(&bench.conn(), &ids);
     assert!(covered > 0, "{fired:?}");
-    assert_eq!(fired.reads.block_rows, covered, "{:?}", fired.reads);
-    assert_eq!(
-        fired.reads.blocks_decompressed, covered,
-        "{:?}",
-        fired.reads
-    );
+    assert_eq!(read.block_rows, covered, "{read:?}");
+    assert_eq!(read.blocks_decompressed, covered, "{read:?}");
 }
 
 /// The ranked hits one prompt's candidates return, with no threshold applied.
@@ -670,7 +675,7 @@ fn two_entities_on_one_turn_fire_from_below_the_top_three() {
         .map(|(_, hit)| hit.turn_id)
         .expect("no single-entity turn below the top three");
 
-    let fired = bench.fired(&cwd, &raw);
+    let (fired, read) = bench.fired_reading(&cwd, &raw);
     let injected: Vec<i64> = fired.hits.iter().map(|hit| hit.turn_id).collect();
     assert_eq!(
         injected,
@@ -678,7 +683,7 @@ fn two_entities_on_one_turn_fire_from_below_the_top_three() {
         "the corroborated turn is the whole of what should have fired"
     );
     assert!(!injected.contains(&single));
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 }
 
 /// A config whose `[injection] prompt_chars` is what the test says, loaded
