@@ -557,6 +557,14 @@ fn config(exclusions: &[&str]) -> Config {
     )
 }
 
+/// What `call` read through `conn`'s database, from the read log, beside what
+/// it returned. Nothing else may read this database between the two readings.
+fn read_by<T>(conn: &Connection, call: impl FnOnce() -> T) -> (T, read_log::Totals) {
+    let before = read_log::totals(conn);
+    let out = call();
+    (out, read_log::totals(conn).since(before))
+}
+
 /// One search, as a read command runs it.
 fn answer(conn: &Connection, exclusions: &[&str], scope: Scope, raw: &str) -> Response {
     search::run(
@@ -1656,7 +1664,9 @@ fn one_session_is_read_once_however_many_hits_it_answered() {
     let bench = bench();
     let conn = bench.conn();
 
-    let response = answer(&conn, &[], Scope::Everything, "retry budget");
+    let (response, read) = read_by(&conn, || {
+        answer(&conn, &[], Scope::Everything, "retry budget")
+    });
     let mut sessions: Vec<&str> = response
         .hits
         .iter()
@@ -1673,8 +1683,8 @@ fn one_session_is_read_once_however_many_hits_it_answered() {
     let ids: Vec<i64> = response.hits.iter().map(|hit| hit.turn_id).collect();
     let covered = testkit::covered_blocks(&conn, &ids);
     assert!(covered < response.hits.len(), "no two hits share a row");
-    assert_eq!(response.reads.block_rows, covered, "{:?}", response.reads);
-    assert_eq!(response.reads.blocks_decompressed, covered);
+    assert_eq!(read.block_rows, covered, "{read:?}");
+    assert_eq!(read.blocks_decompressed, covered);
 }
 
 /// The read log is keyed by database file, so two stores read at the same
@@ -1737,15 +1747,15 @@ fn an_excerpt_of_a_turn_inside_one_block_reads_one_row() {
     bench.spanning();
     let conn = bench.conn();
 
-    let response = answer(&conn, &[], Scope::Everything, INSIDE_WORD);
+    let (response, read) = read_by(&conn, || answer(&conn, &[], Scope::Everything, INSIDE_WORD));
     assert_eq!(response.hits.len(), 1, "{:?}", response.hits);
     assert!(!response.hits[0].excerpt.is_empty());
     assert_eq!(
         testkit::covered_blocks(&conn, &[response.hits[0].turn_id]),
         1
     );
-    assert_eq!(response.reads.block_rows, 1, "{:?}", response.reads);
-    assert_eq!(response.reads.blocks_decompressed, 1);
+    assert_eq!(read.block_rows, 1, "{read:?}");
+    assert_eq!(read.blocks_decompressed, 1);
 }
 
 /// Block reads for excerpts: a turn spanning k blocks fetches k rows and
@@ -1756,13 +1766,15 @@ fn an_excerpt_of_a_turn_spanning_k_blocks_reads_k_rows() {
     bench.spanning();
     let conn = bench.conn();
 
-    let response = answer(&conn, &[], Scope::Everything, SPANNING_WORD);
+    let (response, read) = read_by(&conn, || {
+        answer(&conn, &[], Scope::Everything, SPANNING_WORD)
+    });
     assert_eq!(response.hits.len(), 1, "{:?}", response.hits);
     assert!(response.hits[0].excerpt.contains(SPANNING_WORD));
     let k = testkit::covered_blocks(&conn, &[response.hits[0].turn_id]);
     assert!(k >= 3, "the turn must span three or more blocks: {k}");
-    assert_eq!(response.reads.block_rows, k, "{:?}", response.reads);
-    assert_eq!(response.reads.blocks_decompressed, k);
+    assert_eq!(read.block_rows, k, "{read:?}");
+    assert_eq!(read.blocks_decompressed, k);
 }
 
 /// A long turn is cut down, with the cut marked and the match inside the
@@ -1839,11 +1851,11 @@ fn a_context_window_of_a_turn_inside_one_block_reads_one_row() {
 
     let anchor = turn_at(&conn, SPANNING, 1);
     assert_eq!(testkit::covered_blocks(&conn, &[anchor]), 1);
-    let window = around(&conn, &[], anchor, 0, 0);
+    let (window, read) = read_by(&conn, || around(&conn, &[], anchor, 0, 0));
     assert_eq!(window.turns.len(), 1, "{window:?}");
     assert!(window.turns[0].text.contains(INSIDE_WORD), "{window:?}");
-    assert_eq!(window.reads.block_rows, 1, "{:?}", window.reads);
-    assert_eq!(window.reads.blocks_decompressed, 1);
+    assert_eq!(read.block_rows, 1, "{read:?}");
+    assert_eq!(read.blocks_decompressed, 1);
 }
 
 /// Block reads for context windows: a window whose turns span k blocks fetches
@@ -1857,10 +1869,10 @@ fn a_context_window_spanning_k_blocks_reads_k_rows() {
     let ids = [turn_at(&conn, SPANNING, 0), turn_at(&conn, SPANNING, 1)];
     let k = testkit::covered_blocks(&conn, &ids);
     assert!(k >= 3, "the window must span three or more blocks: {k}");
-    let window = around(&conn, &[], ids[1], 1, 0);
+    let (window, read) = read_by(&conn, || around(&conn, &[], ids[1], 1, 0));
     assert_eq!(window.turns.len(), 2, "{window:?}");
-    assert_eq!(window.reads.block_rows, k, "{:?}", window.reads);
-    assert_eq!(window.reads.blocks_decompressed, k);
+    assert_eq!(read.block_rows, k, "{read:?}");
+    assert_eq!(read.blocks_decompressed, k);
 }
 
 fn around(
@@ -2296,17 +2308,17 @@ fn ids_across_three_sessions_fetch_each_covering_row_once() {
         turn_at(&conn, "session-basic.jsonl", 0),
         turn_at(&conn, "session-errors-a.jsonl", 0),
     ];
-    let fetched = fetch(&conn, &[], &ids);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &ids));
 
     assert_eq!(fetched.records.len(), 4, "{fetched:?}");
     assert!(fetched.absent.is_empty(), "{fetched:?}");
     let covered = testkit::covered_blocks(&conn, &ids);
     assert_eq!(covered, 3, "the two session-recall ids must share a row");
     assert_eq!(
-        fetched.reads.block_rows, covered,
+        read.block_rows, covered,
         "four ids over three rows must fetch three rows: {fetched:?}"
     );
-    assert_eq!(fetched.reads.blocks_decompressed, covered);
+    assert_eq!(read.blocks_decompressed, covered);
 
     // Answered in the order they were asked for, which is what makes the output
     // of `terminus show a b c` readable.
@@ -2466,7 +2478,7 @@ fn an_evicted_session_returns_the_record_flagged_and_reads_none_of_its_rows() {
     )
     .unwrap();
 
-    let fetched = fetch(&conn, &[], &[evicted, intact]);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &[evicted, intact]));
     assert_eq!(fetched.records.len(), 2, "{fetched:?}");
 
     let gone = &fetched.records[0];
@@ -2485,7 +2497,7 @@ fn an_evicted_session_returns_the_record_flagged_and_reads_none_of_its_rows() {
     // Only the intact record's rows, for the one session that still has a
     // body to read.
     assert_eq!(
-        fetched.reads.block_rows,
+        read.block_rows,
         testkit::covered_blocks(&conn, &[intact]),
         "the evicted session's rows were read anyway: {fetched:?}"
     );
@@ -2505,7 +2517,7 @@ fn an_unknown_id_is_a_reason_and_not_an_error() {
         .query_row("SELECT max(id) + 1000 FROM turns", [], |r| r.get(0))
         .unwrap();
 
-    let fetched = fetch(&conn, &[], &[known, unknown]);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &[known, unknown]));
     assert_eq!(fetched.records.len(), 1, "{fetched:?}");
     assert_eq!(fetched.records[0].turn_id, known);
     assert_eq!(
@@ -2517,10 +2529,7 @@ fn an_unknown_id_is_a_reason_and_not_an_error() {
         "{fetched:?}"
     );
     // No row was read for it either.
-    assert_eq!(
-        fetched.reads.block_rows,
-        testkit::covered_blocks(&conn, &[known])
-    );
+    assert_eq!(read.block_rows, testkit::covered_blocks(&conn, &[known]));
 }
 
 /// The same id twice is answered once.
@@ -2530,12 +2539,9 @@ fn a_repeated_id_is_answered_once() {
     let conn = bench.conn();
     let id = turn_at(&conn, "session-recall.jsonl", 0);
 
-    let fetched = fetch(&conn, &[], &[id, id, id]);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &[id, id, id]));
     assert_eq!(fetched.records.len(), 1, "{fetched:?}");
-    assert_eq!(
-        fetched.reads.block_rows,
-        testkit::covered_blocks(&conn, &[id])
-    );
+    assert_eq!(read.block_rows, testkit::covered_blocks(&conn, &[id]));
 }
 
 /// Block reads for `recall_get`: a record inside one block of a session of
@@ -2548,10 +2554,10 @@ fn a_get_of_a_turn_inside_one_block_reads_one_row() {
 
     let id = turn_at(&conn, SPANNING, 1);
     assert_eq!(testkit::covered_blocks(&conn, &[id]), 1);
-    let fetched = fetch(&conn, &[], &[id]);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &[id]));
     assert!(fetched.records[0].body.is_some(), "{fetched:?}");
-    assert_eq!(fetched.reads.block_rows, 1, "{:?}", fetched.reads);
-    assert_eq!(fetched.reads.blocks_decompressed, 1);
+    assert_eq!(read.block_rows, 1, "{read:?}");
+    assert_eq!(read.blocks_decompressed, 1);
 }
 
 /// Block reads for `recall_get`: a record spanning k blocks fetches k rows and
@@ -2565,10 +2571,10 @@ fn a_get_of_a_turn_spanning_k_blocks_reads_k_rows() {
     let id = turn_at(&conn, SPANNING, 0);
     let k = testkit::covered_blocks(&conn, &[id]);
     assert!(k >= 3, "the turn must span three or more blocks: {k}");
-    let fetched = fetch(&conn, &[], &[id]);
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &[], &[id]));
     assert!(fetched.records[0].body.is_some(), "{fetched:?}");
-    assert_eq!(fetched.reads.block_rows, k, "{:?}", fetched.reads);
-    assert_eq!(fetched.reads.blocks_decompressed, k);
+    assert_eq!(read.block_rows, k, "{read:?}");
+    assert_eq!(read.blocks_decompressed, k);
 }
 
 /// All three tools scope to the caller's project, and ids are densely
@@ -2604,7 +2610,9 @@ fn a_get_is_scoped_like_a_search_is() {
     let own = scoped_fetch(&conn, &[], &Scope::parse(&mine), &[id]);
     assert_eq!(own.records.len(), 1, "{own:?}");
 
-    let across = scoped_fetch(&conn, &[], &Scope::parse(&other), &[id]);
+    let (across, read) = read_by(&conn, || {
+        scoped_fetch(&conn, &[], &Scope::parse(&other), &[id])
+    });
     assert!(across.records.is_empty(), "{across:?}");
     assert_eq!(
         across.absent,
@@ -2613,11 +2621,7 @@ fn a_get_is_scoped_like_a_search_is() {
             reason: Reason::NoSuchTurn { turn_id: id },
         }]
     );
-    assert_eq!(
-        across.reads,
-        Default::default(),
-        "an out-of-scope id read a row"
-    );
+    assert_eq!(read, Default::default(), "an out-of-scope id read a row");
 }
 
 /// A turn of an excluded project is absent, and at `*` its reason is the one an
@@ -2636,7 +2640,9 @@ fn a_get_of_an_excluded_projects_turn_is_absent_with_a_reason() {
     let project = testkit::fixture_project("session-recall.jsonl", &bench.root);
     let excluded = project.to_string_lossy().into_owned();
 
-    let fetched = scoped_fetch(&conn, &[&excluded], &Scope::Everything, &[id]);
+    let (fetched, read) = read_by(&conn, || {
+        scoped_fetch(&conn, &[&excluded], &Scope::Everything, &[id])
+    });
     assert!(fetched.records.is_empty(), "{fetched:?}");
     assert_eq!(fetched.absent.len(), 1, "{fetched:?}");
     assert_eq!(
@@ -2644,11 +2650,7 @@ fn a_get_of_an_excluded_projects_turn_is_absent_with_a_reason() {
         Reason::NoSuchTurn { turn_id: id },
         "{fetched:?}"
     );
-    assert_eq!(
-        fetched.reads,
-        Default::default(),
-        "an excluded turn read a row"
-    );
+    assert_eq!(read, Default::default(), "an excluded turn read a row");
 }
 
 /// A turn excluded only by its worktree key is `NoSuchTurn` to get and to

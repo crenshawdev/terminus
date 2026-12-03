@@ -27,7 +27,6 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::error::Result;
 use crate::observe::egress::Redaction;
-use crate::recall::excerpt::Reads;
 use crate::recall::scope::{self, Reason, Scope};
 use crate::store::archive;
 
@@ -86,8 +85,6 @@ pub struct Fetched {
     /// Set when the whole request could return nothing, whatever the ids were -
     /// the scope itself is empty or excluded.
     pub reason: Option<Reason>,
-    /// Block rows this request fetched and blocks it decompressed.
-    pub reads: Reads,
 }
 
 /// Read the verbatim record behind each id.
@@ -197,7 +194,6 @@ pub fn records(conn: &Connection, config: &Config, scope: &Scope, ids: &[i64]) -
         let Some(read) = archive::ranges(conn, &session_key, &wanted).ok().flatten() else {
             continue;
         };
-        fetched.reads.add(&read);
         // Damage is `terminus verify`'s to report. Here it costs this record
         // its body and leaves every other record of the request intact.
         for ((index, _, _), bytes) in ranges.into_iter().zip(read.bytes) {

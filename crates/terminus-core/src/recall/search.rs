@@ -275,9 +275,6 @@ pub struct Hit {
 pub struct Response {
     pub hits: Vec<Hit>,
     pub reason: Option<Reason>,
-    /// Block rows the excerpts fetched and blocks they decompressed. An
-    /// instrument, not an answer: see [`crate::recall::excerpt::Reads`].
-    pub reads: excerpt::Reads,
 }
 
 /// The projection and the ordering, with the one place the bm25 sign is fixed.
@@ -349,7 +346,6 @@ pub fn run(conn: &Connection, config: &Config, request: &Request) -> Result<Resp
         return Ok(Response {
             hits: Vec::new(),
             reason: Some(reason.clone()),
-            reads: excerpt::Reads::default(),
         });
     }
 
@@ -404,19 +400,13 @@ pub fn run(conn: &Connection, config: &Config, request: &Request) -> Result<Resp
     // After the truncation, never before: an excerpt costs a whole decompressed
     // session and the candidate pool is four times what the caller asked for.
     // And not at all when the caller said so - see [`Request::excerpts`].
-    let reads = if request.excerpts {
+    if request.excerpts {
         // The knob is read HERE, at the entry point that already holds the
         // config, and travels down as a value.
-        excerpt::attach(conn, &request.query, &mut hits, &Redaction::of(config))?
-    } else {
-        excerpt::Reads::default()
-    };
+        excerpt::attach(conn, &request.query, &mut hits, &Redaction::of(config))?;
+    }
 
-    Ok(Response {
-        hits,
-        reason: None,
-        reads,
-    })
+    Ok(Response { hits, reason: None })
 }
 
 /// The fts5 expression one request asks for, or `None` when it asks nothing.
