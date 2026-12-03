@@ -92,47 +92,28 @@ pub fn window(
         return Ok(Window::nothing(reason.clone()));
     }
 
-    let Some((session_key, seq)) = conn
-        .query_row(
-            "SELECT session_key, turn_seq FROM turns WHERE id = ?1",
-            [anchor],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        )
+    // One statement for the anchor, its session's link and the scope answer. A
+    // refusal is a miss, so the answer says nothing about whether the id exists:
+    // ids are dense, and any other reason confirms it or names the project.
+    let mut sql = String::from(
+        "SELECT t.session_key, t.turn_seq, m.continues_from
+         FROM turns t LEFT JOIN session_meta m ON m.session_key = t.session_key
+         WHERE t.id = ?",
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(anchor)];
+    scoped.push_filter(&mut sql, &mut params);
+    let Some((session_key, seq, continues_from)) = conn
+        .query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
         .optional()?
     else {
         return Ok(Window::nothing(Reason::NoSuchTurn { turn_id: anchor }));
     };
-
-    let meta: Option<(Option<String>, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT project, project_pre_worktree, continues_from FROM session_meta
-             WHERE session_key = ?1",
-            [&session_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let (project, pre_worktree, continues_from) = meta.unwrap_or((None, None, None));
-
-    // One check covers scope and exclusion, and a no refuses the anchor as
-    // `NoSuchTurn` naming no path: naming the excluded project, at `*` or
-    // anywhere, would confirm the turn exists and say what the project is
-    // called.
-    //
-    // Scope is in the check as well as exclusion. All three MCP tools are
-    // scoped to the current project with `project: "*"` opting out, and this
-    // is the only place the context tool can enforce it: a caller supplies a
-    // turn id, not a search, and ids are densely enumerable (`session_no << 24
-    // | turn_seq`), so a window that scoped nothing would walk out of the
-    // caller's project one id at a time. `search::run` refuses those rows in
-    // SQL through `Scoped::push_filter`; leaving this open was the second door
-    // the module doc above closes for exclusion and had not closed for scoping.
-    //
-    // Answered as `NoSuchTurn` rather than a reason of its own, deliberately:
-    // out of the caller's scope, the turn does not exist, and a distinct reason
-    // would confirm that some other project holds that id.
-    if !scoped.admits(project.as_deref(), pre_worktree.as_deref()) {
-        return Ok(Window::nothing(Reason::NoSuchTurn { turn_id: anchor }));
-    }
 
     let low = seq - before.min(MAX_CONTEXT_SIDE) as i64;
     let high = seq + after.min(MAX_CONTEXT_SIDE) as i64;

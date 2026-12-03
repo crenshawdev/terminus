@@ -2016,9 +2016,10 @@ fn a_window_into_an_excluded_project_is_empty_with_a_reason() {
 
     assert!(!around(&conn, &[], anchor, 1, 1).turns.is_empty());
 
-    let hidden = around(&conn, &[&alpha_key], anchor, 1, 1);
+    let (hidden, read) = read_by(&conn, || around(&conn, &[&alpha_key], anchor, 1, 1));
     assert!(hidden.turns.is_empty());
     assert_eq!(hidden.reason, Some(Reason::NoSuchTurn { turn_id: anchor }));
+    assert_eq!(read, Default::default(), "an excluded anchor read a row");
 
     // And a turn that is not archived at all is a reason too, not a panic.
     let missing = around(&conn, &[], -1, 1, 1);
@@ -2135,7 +2136,14 @@ fn a_context_window_is_scoped_like_a_search_is() {
     assert_eq!(own.reason, None);
 
     // Standing in another project, that id is not the caller's to read.
-    let across = scoped_around(&conn, &[], &Scope::parse(&other), anchor, 2, 2);
+    let (across, read) = read_by(&conn, || {
+        scoped_around(&conn, &[], &Scope::parse(&other), anchor, 2, 2)
+    });
+    assert_eq!(
+        read,
+        Default::default(),
+        "an out-of-scope anchor read a row"
+    );
     assert!(
         across.turns.is_empty(),
         "a context window read across a project boundary: {across:?}"
@@ -2751,4 +2759,83 @@ fn a_turn_excluded_only_by_its_worktree_key_is_refused_by_get_and_context() {
         let open = scoped_around(&conn, &[], &scope, forked, 1, 1);
         assert!(!open.turns.is_empty(), "{scope:?}: {open:?}");
     }
+}
+
+/// Excluding the filesystem root reads nothing through either turn-id door, and
+/// each answers with the reason a search gets.
+#[test]
+fn excluding_the_root_is_answered_by_get_and_context_and_reads_nothing() {
+    let bench = bench();
+    let conn = bench.conn();
+    let id = turn_at(&conn, "session-recall.jsonl", 2);
+
+    let (fetched, read) = read_by(&conn, || fetch(&conn, &["/"], &[id]));
+    assert_eq!(
+        fetched.reason,
+        Some(Reason::EverythingExcluded),
+        "{fetched:?}"
+    );
+    assert!(fetched.records.is_empty(), "{fetched:?}");
+    assert_eq!(read, Default::default(), "get read under /");
+
+    let (window, read) = read_by(&conn, || around(&conn, &["/"], id, 1, 1));
+    assert_eq!(
+        window.reason,
+        Some(Reason::EverythingExcluded),
+        "{window:?}"
+    );
+    assert!(window.turns.is_empty(), "{window:?}");
+    assert_eq!(read, Default::default(), "context read under /");
+}
+
+/// A session with no `session_meta` row is served at `*` and refused under a
+/// named project, by get and by context: the LEFT join admits it and the
+/// project clause cannot match a null.
+#[test]
+fn a_turn_with_no_meta_row_is_served_at_star_and_refused_under_a_name() {
+    let bench = bench();
+    let conn = bench.conn();
+    let id = turn_at(&conn, "session-recall.jsonl", 2);
+    let key: String = conn
+        .query_row("SELECT session_key FROM turns WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute("DELETE FROM session_meta WHERE session_key = ?1", [&key])
+        .unwrap();
+    // A project another session still holds, or the scope resolves to
+    // `UnknownProject` and says nothing about the join.
+    let named: String = conn
+        .query_row(
+            "SELECT project FROM session_meta WHERE project IS NOT NULL
+              ORDER BY project LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let fetched = fetch(&conn, &[], &[id]);
+    assert_eq!(fetched.records.len(), 1, "{fetched:?}");
+    assert_eq!(fetched.records[0].project, None);
+    let window = around(&conn, &[], id, 1, 1);
+    assert_eq!(window.reason, None, "{window:?}");
+    assert!(window.turns.iter().any(|turn| turn.is_anchor), "{window:?}");
+
+    let scope = Scope::parse(&named);
+    let fetched = scoped_fetch(&conn, &[], &scope, &[id]);
+    assert!(fetched.records.is_empty(), "{fetched:?}");
+    assert_eq!(
+        fetched.reason, None,
+        "the scope itself resolved: {fetched:?}"
+    );
+    assert_eq!(
+        fetched.absent,
+        vec![get::Absent {
+            turn_id: id,
+            reason: Reason::NoSuchTurn { turn_id: id },
+        }]
+    );
+    let window = scoped_around(&conn, &[], &scope, id, 1, 1);
+    assert!(window.turns.is_empty(), "{window:?}");
+    assert_eq!(window.reason, Some(Reason::NoSuchTurn { turn_id: id }));
 }
