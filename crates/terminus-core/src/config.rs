@@ -407,13 +407,6 @@ impl Default for Snapshot {
 /// The resolved config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The file these values came from, when they came from one.
-    ///
-    /// Set by [`Config::load_from`] and by nothing else, because that is the
-    /// one place the path exists: `config_dir()` re-resolved later can name a
-    /// different file than the one that was read, which is exactly wrong under
-    /// `TERMINUS_CONFIG_DIR` and for any caller that named its own directory.
-    source: Option<PathBuf>,
     roots: Vec<PathBuf>,
     exclusions: Vec<String>,
     /// Every spelling the exclusions match: each one as configured, plus the
@@ -437,8 +430,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            // Built in memory, so there is no file for a refusal to name.
-            source: None,
             roots: Vec::new(),
             exclusions: Vec::new(),
             exclusion_spellings: Vec::new(),
@@ -490,12 +481,7 @@ impl Config {
         if file.provider.is_some() {
             return Err(Error::ProviderRemoved { path });
         }
-        let mut config = Config::resolve(file)?;
-        // Whether or not the file was there. An absent file resolves to the
-        // defaults and still records where they would have come from, which is
-        // what `terminus doctor` prints when it says where it looked.
-        config.source = Some(path);
-        Ok(config)
+        Config::resolve(file)
     }
 
     /// A config built from roots and exclusions, every other setting at its
@@ -570,20 +556,6 @@ impl Config {
         // the same off.
         config.redact_recall = file.privacy.redact_recall.unwrap_or(false);
         Ok(config)
-    }
-
-    /// The `terminus.toml` these values were read from.
-    ///
-    /// `None` for a config built in memory - [`Config::from_parts`] and
-    /// [`Config::default`] - and `Some` for every config
-    /// [`Config::load_from`] produced, including one whose file was not there:
-    /// the path is where the values would have come from, not proof that they
-    /// did.
-    ///
-    /// No command reads it today. It stays so a message about this file can
-    /// name the file that was actually read.
-    pub fn source_path(&self) -> Option<&Path> {
-        self.source.as_deref()
     }
 
     /// How many characters the SessionStart resume brief may carry.
