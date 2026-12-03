@@ -1105,12 +1105,13 @@ fn non_empty_var(name: &str) -> Option<std::ffi::OsString> {
     }
 }
 
-/// The read side of exclusion: the one way a read path lists sessions.
+/// The read side of exclusion.
 ///
-/// **Every future read path is required to go through this module** rather than
-/// querying `session_meta` directly. Search, injection and the MCP tools all
-/// reuse it; a query that reaches past it is how an excluded
-/// project becomes visible again.
+/// Which sessions a reader may see is decided by the predicate
+/// `Scoped::push_filter` writes into the reader's own statement, so a reader
+/// carries the check where it selects rows. This module supplies the project
+/// keys that predicate's exclusion lists are built from, and the counts
+/// `status` prints; `is_excluded` is retention's check, since retention writes.
 ///
 /// The failure this exists to prevent: the incumbent honors exclusion on write
 /// and ignores it on read. Terminus honors
@@ -1127,7 +1128,8 @@ fn non_empty_var(name: &str) -> Option<std::ffi::OsString> {
 /// either path.
 ///
 /// A session whose `project` is null - one real transcript carries no `cwd` at
-/// all - is visible, because nothing can say it is excluded.
+/// all - stays visible under every exclusion but the root, because nothing can
+/// say it is excluded; an exclusion of the root hides every session.
 pub mod visible {
     use rusqlite::Connection;
 

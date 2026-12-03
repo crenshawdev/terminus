@@ -286,9 +286,9 @@ pub struct Response {
 /// passes.
 ///
 /// The join to `session_meta` is a LEFT join on purpose. An inner join would
-/// drop every turn of a session that has no meta row, which is the damage
-/// `config::visible::sessions` deliberately keeps visible: a session archived
-/// without meta is a bug to see, not a bug to hide.
+/// drop every turn of a session that has no meta row, which is damage the
+/// listings keep visible too: a session archived without meta is a bug to see,
+/// not a bug to hide.
 const HEAD: &str = "
     SELECT t.id,
            t.session_key,
