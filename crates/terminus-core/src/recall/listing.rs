@@ -40,6 +40,25 @@ pub struct Session {
 /// outside a named scope rather than silently dropped: `terminus verify` is what
 /// reports that damage, and a listing that hid it would hide the evidence.
 pub fn sessions(conn: &Connection, scoped: &Scoped) -> Result<Vec<Session>> {
+    select_sessions(conn, scoped, None)
+}
+
+/// The sessions among `keys` that `scoped` allows, in ingest order.
+///
+/// A key that names no session, or one the scope refuses, is not in the answer.
+pub fn sessions_by_key(
+    conn: &Connection,
+    scoped: &Scoped,
+    keys: &[String],
+) -> Result<Vec<Session>> {
+    select_sessions(conn, scoped, Some(keys))
+}
+
+fn select_sessions(
+    conn: &Connection,
+    scoped: &Scoped,
+    keys: Option<&[String]>,
+) -> Result<Vec<Session>> {
     if scoped.is_empty() {
         return Ok(Vec::new());
     }
@@ -55,6 +74,10 @@ pub fn sessions(conn: &Connection, scoped: &Scoped) -> Result<Vec<Session>> {
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     scoped.push_filter(&mut sql, &mut params);
+    if let Some(keys) = keys {
+        sql.push_str(" AND s.session_key IN (SELECT value FROM json_each(?))");
+        params.push(Box::new(serde_json::Value::from(keys).to_string()));
+    }
     sql.push_str(" ORDER BY s.session_no");
 
     let mut statement = conn.prepare(&sql)?;

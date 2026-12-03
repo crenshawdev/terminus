@@ -21,9 +21,10 @@
 //! manifest that describes some of the files beside it, and overwriting a file
 //! this command did not write is not a thing it may do at all.
 //!
-//! Sessions come from `config::visible::sessions`. Export is a read path and
-//! exclusion binds every read path alike: a project the user excluded is not
-//! written out to a directory they may hand to someone else.
+//! Sessions come from core listing statements that carry the scope predicate.
+//! Export is a read path and exclusion binds every read path alike: a project
+//! the user excluded is not written out to a directory they may hand to someone
+//! else.
 //!
 //! **`--stdout` is the same bytes for a reader that keeps none of them.** A tool
 //! that recomputes something from the archive on every run wants only the
@@ -35,7 +36,6 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use terminus_core::config::visible;
 use terminus_core::recall::listing;
 use terminus_core::recall::scope::{self, Scope};
 use terminus_core::store::{archive, ARCHIVE_FORMAT, META_ARCHIVE_FORMAT};
@@ -140,30 +140,31 @@ fn stream_out(reader: &Reader) -> Result<(), Failure> {
         errln!("terminus: {line}");
     }
     let conn = reader.store().conn();
-    let visible = visible::sessions(conn, reader.config()).map_err(op)?;
+    let scoped = scope::resolve(conn, reader.config(), &Scope::Everything).map_err(op)?;
     let requested = requested_keys()?;
 
-    let sessions: Vec<&visible::Session> = match requested.is_empty() {
-        true => visible.iter().collect(),
+    let sessions: Vec<listing::Session> = match requested.is_empty() {
+        true => listing::sessions(conn, &scoped).map_err(op)?,
         false => {
-            let by_key: HashMap<&str, &visible::Session> = visible
+            let found = listing::sessions_by_key(conn, &scoped, &requested).map_err(op)?;
+            let by_key: HashMap<&str, &listing::Session> = found
                 .iter()
                 .map(|session| (session.session_key.as_str(), session))
                 .collect();
             requested
                 .iter()
                 .filter_map(|key| {
-                    let found = by_key.get(key.as_str()).copied();
-                    if found.is_none() {
+                    let session = by_key.get(key.as_str()).copied();
+                    if session.is_none() {
                         not_found(key);
                     }
-                    found
+                    session.cloned()
                 })
                 .collect()
         }
     };
 
-    for session in sessions {
+    for session in &sessions {
         let Some(Streamed { header, body }) = read_one(reader, session)? else {
             not_found(&session.session_key);
             continue;
@@ -201,7 +202,7 @@ fn not_found(key: &str) {
 /// One session's header line and bytes, read under one snapshot so the
 /// watermark is the one those bytes were read under. `None` when retention
 /// deleted the session after it was listed.
-fn read_one(reader: &Reader, session: &visible::Session) -> Result<Option<Streamed>, Failure> {
+fn read_one(reader: &Reader, session: &listing::Session) -> Result<Option<Streamed>, Failure> {
     let key = &session.session_key;
     let fail = |e: &dyn std::fmt::Display| Failure::Operational(format!("{key}: {e}"));
     let tx = reader

@@ -1037,6 +1037,62 @@ fn export_stdout_streams_only_the_keys_on_stdin() {
     );
 }
 
+/// No keys is every visible session, and the predicate is in that path too.
+#[test]
+fn export_stdout_with_no_keys_leaves_out_an_excluded_project() {
+    let (bench, keys) = stocked();
+    const HIDDEN: &str = "/data/projects/excluded-from-export";
+    bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = ?2 WHERE session_key = ?1",
+            rusqlite::params![key_of(&keys[3]), HIDDEN],
+        )
+        .unwrap();
+    bench.config(&format!("exclude = [\"{HIDDEN}\"]\n"));
+
+    let out = bench.run_with_stdin(&["export", "--stdout"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let sessions = streamed(&out);
+    assert_eq!(sessions.len(), (SESSIONS - 1) as usize);
+    assert!(
+        !sessions
+            .iter()
+            .any(|(h, _)| h["session_key"] == key_of(&keys[3]).as_str()),
+        "the excluded session was streamed"
+    );
+}
+
+/// Excluding `/` is "read nothing": no header at all, and a key asked for by
+/// name reads as one that is not there.
+#[test]
+fn excluding_the_root_streams_nothing_and_answers_a_key_not_found() {
+    let (bench, keys) = stocked();
+    bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+    bench.config("exclude = [\"/\"]\n");
+
+    let out = bench.run_with_stdin(&["export", "--stdout"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "a session was streamed under /");
+
+    let key = key_of(&keys[0]);
+    let out = bench.run_with_stdin(&["export", "--stdout"], &format!("{key}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "a session was streamed under /");
+    assert!(
+        stderr(&out).contains(&format!("{key}: not found")),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn export_stdout_with_a_directory_or_json_is_misuse() {
     let (bench, _keys) = stocked();
