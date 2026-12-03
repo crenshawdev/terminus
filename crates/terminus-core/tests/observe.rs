@@ -515,6 +515,40 @@ fn regenerate_leaves_an_excluded_projects_observation_alone() {
     assert_ne!(bench.rows()[0].2.as_deref(), Some(MARKER));
 }
 
+/// Excluding `/` makes `regenerate` select nothing, a stored observation whose
+/// session has no project included. Under any other exclusion that row is
+/// selected and rewritten.
+#[test]
+fn regenerate_under_the_root_exclusion_selects_nothing_even_a_projectless_row() {
+    const MARKER: &str = "marker, not facts";
+    let bench = pass_bench();
+    bench.transcript(IDLE, &ts("-10 hours"), "cargo test -p terminus-core");
+    assert_eq!(bench.pass().observations.written, 1);
+    bench
+        .conn()
+        .execute_batch("UPDATE session_meta SET project = NULL, project_pre_worktree = NULL;")
+        .unwrap();
+    bench
+        .conn()
+        .execute("UPDATE observations SET mechanical = ?1", [MARKER])
+        .unwrap();
+
+    let selector = observe::Selector::default();
+    let config = |excluded: &str| {
+        terminus_core::config::Config::from_parts(
+            vec![bench.claude.clone()],
+            vec![excluded.to_owned()],
+        )
+    };
+    let root = observe::regenerate(&bench.conn(), &config("/"), &selector).unwrap();
+    assert_eq!((root.selected, root.rewritten), (0, 0), "{root:?}");
+    assert_eq!(bench.rows()[0].2.as_deref(), Some(MARKER));
+
+    let other = observe::regenerate(&bench.conn(), &config("/somewhere/else"), &selector).unwrap();
+    assert_eq!((other.selected, other.rewritten), (1, 1), "{other:?}");
+    assert_ne!(bench.rows()[0].2.as_deref(), Some(MARKER));
+}
+
 /// More newly finalized sessions than one pass may observe: the pass writes
 /// the bound's worth, and the line naming the rest goes under `notes` with
 /// `error` left null, because nothing failed (#96).

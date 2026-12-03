@@ -32,7 +32,7 @@ pub mod mechanical;
 
 use rusqlite::Connection;
 
-use crate::config::{visible, Config};
+use crate::config::Config;
 use crate::error::Result;
 use crate::recall::scope::{self, Scope, Scoped};
 
@@ -180,9 +180,9 @@ fn write_one(conn: &Connection, session_key: &str, session_id: Option<&str>) -> 
 
 /// Which rows a regenerate acts on.
 ///
-/// Without a bound it selects every visible session, which is what makes a bare
-/// `terminus observations regenerate` mean "all of them" rather than "none of
-/// them".
+/// Without a bound it selects every session the scope predicate allows, which
+/// is what makes a bare `terminus observations regenerate` mean "all of them"
+/// rather than "none of them".
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Selector<'a> {
     /// Sessions whose `session_meta.last_turn_at` is at or after this bound.
@@ -196,7 +196,7 @@ pub struct Selector<'a> {
 /// What one regenerate did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Regenerated {
-    /// Rows the selector named AND the exclusion gate allows.
+    /// Rows the selector named that the scope predicate allows.
     pub selected: usize,
     /// Rows whose `mechanical` column was rewritten.
     pub rewritten: usize,
@@ -216,10 +216,10 @@ pub struct Regenerated {
 /// parts it did not touch. One column, on exactly the selected rows, is what
 /// makes a run under a narrowed selector provably scoped.
 ///
-/// **Through `config::visible::sessions`.** This reads one blob per selected
-/// session, and exclusion is retroactive: a project excluded after its
-/// sessions were archived must stop being read, by a rebuild as much as by a
-/// query.
+/// **The scope predicate is in the selecting statement.** This reads one blob
+/// per selected session, and exclusion is retroactive: a project excluded
+/// after its sessions were archived must stop being read, by a rebuild as much
+/// as by a query. With the filesystem root excluded nothing is selected.
 ///
 /// **Unbounded, unlike [`observe_new`].** The pass is bounded because it runs
 /// inside the hook path on every prompt; this is asked for explicitly, the way
@@ -232,28 +232,29 @@ pub fn regenerate(
 ) -> Result<Regenerated> {
     let mut out = Regenerated::default();
 
-    let allowed: std::collections::BTreeSet<String> = visible::sessions(conn, config)?
-        .into_iter()
-        .map(|session| session.session_key)
-        .collect();
+    let scoped = scope::resolve(conn, config, &Scope::Everything)?;
+    if scoped.is_empty() {
+        return Ok(out);
+    }
 
     let selected: Vec<String> = {
-        let mut statement = conn.prepare(
+        let mut sql = String::from(
             "SELECT o.session_key
                FROM observations o
+               JOIN sessions s ON s.session_key = o.session_key
                LEFT JOIN session_meta m ON m.session_key = o.session_key
-              WHERE (?1 IS NULL OR m.last_turn_at >= ?1)
-              ORDER BY o.session_key",
-        )?;
-        let rows = statement.query_map([selector.since], |r| r.get::<_, String>(0))?;
-        let mut keys = Vec::new();
-        for row in rows {
-            let key = row?;
-            if allowed.contains(&key) {
-                keys.push(key);
-            }
-        }
-        keys
+              WHERE (?1 IS NULL OR m.last_turn_at >= ?1)",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(selector.since.map(str::to_owned))];
+        scoped.push_filter(&mut sql, &mut params);
+        sql.push_str(" ORDER BY o.session_key");
+
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<std::result::Result<_, _>>()?
     };
     out.selected = selected.len();
 
