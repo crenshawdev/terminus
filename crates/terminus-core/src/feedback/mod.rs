@@ -97,6 +97,7 @@ pub struct Labeled {
 
 impl Labeled {
     /// How many labels of one kind this pass wrote.
+    #[cfg(feature = "testkit")]
     pub fn count(&self, label: &str) -> usize {
         self.labels
             .iter()

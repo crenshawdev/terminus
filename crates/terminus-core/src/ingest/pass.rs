@@ -104,6 +104,7 @@ pub struct Snapshotted {
 
 impl Summary {
     /// Files walked that did not commit and did not fail: nothing new to read.
+    #[cfg(feature = "testkit")]
     pub fn files_unchanged(&self) -> usize {
         self.files_walked - self.files_committed - self.failures.len()
     }

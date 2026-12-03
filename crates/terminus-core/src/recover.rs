@@ -71,6 +71,7 @@ pub struct Recovered {
 }
 
 impl Recovered {
+    #[cfg(feature = "testkit")]
     pub fn repaired(&self) -> bool {
         !self.lowered.is_empty() || !self.removed.is_empty()
     }
