@@ -24,6 +24,13 @@
 //! returns nothing". Neither are numbers or booleans: an attachment's byte count
 //! is not a word anybody searches for, and every digit run in the index costs
 //! FTS bytes.
+//!
+//! The projection takes a [`KeyPolicy`]. [`project`] is the no-policy case and
+//! the one the index is built from. Under a policy, a string held directly
+//! under a key the policy takes, inside the three subtrees `leaves` walks (a
+//! `tool_use` input, `toolUseResult` and `attachment`), comes out as the
+//! policy's text. Keys are still never emitted, and the policy is the caller's:
+//! this module knows no more of what it stands for than a test and a string.
 
 use serde_json::Value;
 
@@ -45,7 +52,37 @@ pub const MAX_DEPTH: usize = 8;
 /// found is not a turn recall was going to find.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 
-/// The searchable text of one turn record.
+/// What a caller does about the key a string is held under.
+///
+/// A key's name is put to `is_key`, and a string held directly under a key that
+/// passes comes out as `replacement` in place of its own text. The projection
+/// drops every key, so this is the one place a caller can act on a name (#62).
+#[derive(Clone, Copy)]
+pub struct KeyPolicy {
+    is_key: fn(&str) -> bool,
+    replacement: &'static str,
+}
+
+impl KeyPolicy {
+    /// Replace a string held under any key `is_key` accepts with `replacement`.
+    pub const fn new(is_key: fn(&str) -> bool, replacement: &'static str) -> KeyPolicy {
+        KeyPolicy {
+            is_key,
+            replacement,
+        }
+    }
+
+    /// Replace nothing: every string comes out as it is.
+    pub const fn none() -> KeyPolicy {
+        KeyPolicy::new(|_| false, "")
+    }
+
+    fn replacement(&self, key: &str) -> Option<&'static str> {
+        (self.is_key)(key).then_some(self.replacement)
+    }
+}
+
+/// The searchable text of one turn record, with no key policy.
 ///
 /// The input is the record's parsed JSON. A caller with only bytes parses once
 /// and passes the value in: `derive_turn` needs the same value for entity
@@ -53,7 +90,15 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// `Scan` holds every record of a session and one `Value` each would hold the
 /// session's whole JSON tree in memory.
 pub fn project(record: &Value) -> String {
-    let mut out = Projector::default();
+    project_with(record, KeyPolicy::none())
+}
+
+/// [`project`], with `policy` applied to the strings held under keys.
+pub fn project_with(record: &Value, policy: KeyPolicy) -> String {
+    let mut out = Projector {
+        policy,
+        ..Projector::default()
+    };
     if let Some(message) = record.get("message") {
         out.message(message);
     }
@@ -73,6 +118,7 @@ pub fn project(record: &Value) -> String {
 struct Projector {
     text: String,
     remaining: usize,
+    policy: KeyPolicy,
     /// Set once a piece is cut short or nothing more can fit. Later pieces add
     /// nothing, so the body ends on the cut and never on a gap.
     full: bool,
@@ -83,6 +129,7 @@ impl Default for Projector {
         Projector {
             text: String::new(),
             remaining: MAX_BODY_BYTES,
+            policy: KeyPolicy::none(),
             full: false,
         }
     }
@@ -186,8 +233,17 @@ impl Projector {
                 }
             }
             Value::Object(map) => {
-                for (_, item) in map {
-                    self.leaves(item, depth + 1);
+                for (key, item) in map {
+                    match (item, self.policy.replacement(key)) {
+                        // Only where `leaves` would have emitted the string
+                        // itself: at the depth limit it emits nothing.
+                        (Value::String(_), Some(text)) => {
+                            if depth + 1 < MAX_DEPTH {
+                                self.push(text);
+                            }
+                        }
+                        _ => self.leaves(item, depth + 1),
+                    }
                 }
             }
             _ => {}
