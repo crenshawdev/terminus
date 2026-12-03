@@ -287,6 +287,33 @@ fn a_session_in_an_excluded_project_is_passed_over_and_counted() {
     assert_eq!(selection.excluded, 1);
 }
 
+/// Excluding `/` reads nothing, a session with no project included, so
+/// retention may neither evict nor delete it and counts it as excluded. The
+/// control shows the same session is named once `/` is not excluded.
+#[test]
+fn excluding_the_root_spares_a_projectless_session_under_either_action() {
+    for policy in [EVICT_30, DELETE_30] {
+        let bench = bench();
+        let key = bench.plant("lost.jsonl", "/data/code/alpha", Some(ANCIENT), true);
+        bench.remove_transcript(&key);
+        bench
+            .conn()
+            .execute(
+                "UPDATE session_meta SET project = NULL, project_pre_worktree = NULL",
+                [],
+            )
+            .unwrap();
+
+        let named = bench.evaluate(&config(policy));
+        assert_eq!(named.evict.len() + named.delete.len(), 1, "{policy}");
+        assert_eq!(named.excluded, 0, "{policy}");
+
+        let selection = bench.evaluate(&config(&format!("exclude = [\"/\"]\n{policy}")));
+        assert!(selection.is_empty(), "{policy}: {selection:?}");
+        assert_eq!(selection.excluded, 1, "{policy}");
+    }
+}
+
 /// The bound. One evaluation names at most `MAX_PER_PASS` per action, oldest
 /// first, and says how many it left - which is what lets a reader tell "there
 /// is nothing left to do" from "the rest is coming next pass".

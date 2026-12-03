@@ -228,8 +228,9 @@ fn cutoff_at(conn: &Connection, now: &str, age_days: u32) -> Result<String> {
 /// Both keys, for the reason `config::visible` gives: a worktree session
 /// carries the folded parent repo in `project` and the worktree path in the
 /// pre-mapping column, and a user may reasonably have excluded either one.
-/// The check is `visible::is_excluded`, so retention and every read path agree
-/// on what is excluded.
+/// The check is `visible::is_excluded`, which also answers yes for every
+/// session under an exclusion of the root, so retention and every read path
+/// agree on what is excluded.
 fn is_excluded(config: &Config, row: &Candidate) -> bool {
     visible::is_excluded(
         config,

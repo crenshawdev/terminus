@@ -1250,10 +1250,14 @@ pub mod visible {
 
     /// Is a session with these two keys inside an excluded project, under
     /// either of them?
+    ///
+    /// An exclusion of the root excludes every session, keys or none, which is
+    /// the answer the readers' scope gives.
     pub fn is_excluded(config: &Config, project: Option<&str>, pre_worktree: Option<&str>) -> bool {
-        [project, pre_worktree]
-            .into_iter()
-            .flatten()
-            .any(|key| config.excludes_path(std::path::Path::new(key)))
+        config.excludes_everything()
+            || [project, pre_worktree]
+                .into_iter()
+                .flatten()
+                .any(|key| config.excludes_path(std::path::Path::new(key)))
     }
 }
