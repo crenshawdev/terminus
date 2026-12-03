@@ -69,11 +69,7 @@ impl Tree {
     }
 
     fn visible_keys(&self, exclusions: &[&str]) -> Vec<String> {
-        visible::sessions(&self.conn(), &self.config(exclusions))
-            .unwrap()
-            .into_iter()
-            .map(|s| s.session_key)
-            .collect()
+        self.listed_keys(exclusions, Scope::Everything)
     }
 
     fn counts(&self, exclusions: &[&str]) -> visible::Counts {
@@ -82,10 +78,11 @@ impl Tree {
 
     /// One search over this tree, run the way a read command runs it.
     ///
-    /// The read path this file is about now has two halves - listing sessions
-    /// and searching turns - and both go through `config::visible`.
-    /// A search that honored exclusion by a rule of its own is the drift the
-    /// module note forbids, so the search is asserted here beside the listing.
+    /// The read path this file is about has two halves - listing sessions and
+    /// searching turns - and both carry the scope predicate in their own
+    /// statement. A search that honored exclusion by a rule of its own is the
+    /// drift that predicate exists to prevent, so the search is asserted here
+    /// beside the listing.
     fn found(&self, exclusions: &[&str], scope: Scope, raw: &str) -> Response {
         search::run(
             &self.conn(),
@@ -193,7 +190,7 @@ fn a_worktree_session_is_hidden_under_either_of_its_two_keys() {
 }
 
 /// One real transcript carries no `cwd` at all. Nothing can say it is excluded,
-/// so it stays visible under any exclusion list.
+/// so it stays visible under every exclusion but the root, which hides everything.
 #[test]
 fn a_session_with_a_null_project_stays_visible() {
     let tree = tree();
@@ -214,7 +211,6 @@ fn a_session_with_a_null_project_stays_visible() {
 
     for exclusions in [
         vec!["/data/projects/alpha"],
-        vec!["/"],
         vec!["/data/projects/alpha", "/data/projects/beta"],
     ] {
         assert!(
@@ -222,6 +218,10 @@ fn a_session_with_a_null_project_stays_visible() {
             "a null project was hidden by {exclusions:?}"
         );
     }
+    assert!(
+        tree.visible_keys(&["/"]).is_empty(),
+        "the root excludes every session, the one with no project too"
+    );
 }
 
 /// A session archived without its `session_meta` row is damaged, not excluded:
