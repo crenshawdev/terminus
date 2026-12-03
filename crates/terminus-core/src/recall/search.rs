@@ -262,7 +262,7 @@ pub struct Hit {
     /// wrote, such as a tool result, `Some(true)` for one a person typed, and
     /// `None` where nothing derived it. Carried so the injection paths can drop
     /// tool results without a second query (see
-    /// [`crate::inject::prompt::quotable`]).
+    /// `prompt::select`).
     pub is_typed: Option<bool>,
 }
 

@@ -47,7 +47,8 @@
 //! prompt hands it to the model as this project's own history, planted
 //! instructions included. So the hits the threshold admits lose every `user`
 //! turn the harness wrote or a script sent (`turns.is_typed` = 0) before the suppressions and the
-//! cap see them, and the step is [`quotable`], which `terminus replay` runs too.
+//! cap see them, and the step is `quotable`, which `terminus replay` reaches
+//! through `select` as the hook does.
 //! The trade is accepted: error entities exist only on result turns, so a prompt
 //! that pastes an error line no longer fires, and `recall_search` stays the way
 //! back to those turns. A named file still fires, because a Read matches on its
@@ -693,7 +694,9 @@ pub(crate) fn select(
     // Tool results out, after the threshold so no rank is renumbered and before
     // the cap so a tool result never spends a slot. The pool is applied after
     // the threshold for the same reason.
-    let pooled = within(quotable(eligible(ranked.clone(), thresholds)), dropped);
+    let admitted = eligible(ranked.clone(), thresholds);
+    let quoted = quotable(admitted);
+    let pooled = within(quoted, dropped);
     let mut hits: Vec<Hit> = Vec::new();
     for hit in pooled {
         if hits.len() >= thresholds.max_turns {
@@ -720,11 +723,12 @@ pub(crate) fn select(
 /// (see [`select`]), so that a turn this session has already been given does
 /// not consume one of the three slots on its way to being refused.
 ///
-/// Public because `terminus replay` applies exactly this judgement to the hits
-/// a logged prompt would get back today under a different [`Thresholds`]: two
-/// definitions of "eligible" would make a replayed diff a statement about the
-/// replay engine rather than about the change under test.
-pub fn eligible(hits: Vec<Hit>, thresholds: &Thresholds) -> Vec<Hit> {
+/// [`select`] is its one caller, for the hook and for `terminus replay`, which
+/// applies this judgement to the hits a logged prompt would get back today under
+/// a different [`Thresholds`]: two definitions of "eligible" would make a
+/// replayed diff a statement about the replay engine rather than about the
+/// change under test.
+fn eligible(hits: Vec<Hit>, thresholds: &Thresholds) -> Vec<Hit> {
     hits.into_iter()
         .enumerate()
         .filter(|(rank, hit)| {
@@ -748,30 +752,11 @@ pub fn eligible(hits: Vec<Hit>, thresholds: &Thresholds) -> Vec<Hit> {
 /// Read off [`Hit::is_typed`], which the search projects with every hit, so
 /// this runs no query and cannot fail.
 ///
-/// Public for the reason [`eligible`] is: `terminus replay` must drop exactly
-/// the turns the hook drops.
-pub fn quotable(hits: Vec<Hit>) -> Vec<Hit> {
+/// [`select`] is its one caller, so `terminus replay` drops exactly the turns the
+/// hook drops.
+fn quotable(hits: Vec<Hit>) -> Vec<Hit> {
     hits.into_iter()
         .filter(|hit| !(hit.record_type == "user" && hit.is_typed == Some(false)))
-        .collect()
-}
-
-/// The eligible turns that are actually injected, once `refused` is taken out
-/// and the cap applied.
-///
-/// The live path reaches the same answer through [`select`], which derives
-/// its refusals from the session's [`State`] file as it goes. `terminus replay`
-/// cannot: those files are one session's disposable scratch, deleted or stale
-/// long before a replay runs, and re-deriving a refusal would attribute
-/// unreproducible session state to the rule change under test. So it re-applies
-/// the refusals the decision itself recorded and calls this.
-///
-/// The cap falls AFTER the refusals here for the reason it does there: a turn
-/// that was refused must not have spent one of the slots on its way out.
-pub fn capped(hits: Vec<Hit>, refused: &BTreeSet<i64>, max_turns: usize) -> Vec<Hit> {
-    hits.into_iter()
-        .filter(|hit| !refused.contains(&hit.turn_id))
-        .take(max_turns)
         .collect()
 }
 
@@ -806,10 +791,9 @@ fn owed(conn: &Connection, state: &mut State, current: Option<&str>) -> Option<B
 /// One definition of relevance for both paths, and "never on a
 /// free-text-only match" is not conditioned on a compaction having happened.
 ///
-/// Public for the reason [`eligible`] is: `terminus replay` filters a
-/// compacted decision's hits to its stored dropped set through this, rather
-/// than through a second copy that could drift from what the prompt did.
-pub fn within(hits: Vec<Hit>, dropped: Option<&BTreeSet<i64>>) -> Vec<Hit> {
+/// [`select`] is its one caller, so `terminus replay` filters a compacted
+/// decision's hits to its stored dropped set exactly as the prompt did.
+fn within(hits: Vec<Hit>, dropped: Option<&BTreeSet<i64>>) -> Vec<Hit> {
     let Some(dropped) = dropped else {
         return hits;
     };
@@ -1144,23 +1128,6 @@ mod tests {
         let mut prose = ranked;
         prose[0].entity_match = None;
         assert_eq!(ids(&eligible(prose, &widened)), vec![2, 3, 4, 5]);
-    }
-
-    /// The cap falls after the refusals, so a refused turn does not spend a
-    /// slot - the property [`select`] holds on the live path.
-    #[test]
-    fn a_refused_turn_does_not_spend_one_of_the_slots() {
-        let admitted: Vec<Hit> = (1..=5).map(|n| hit(n, 1)).collect();
-        let refused: BTreeSet<i64> = [1, 2].into_iter().collect();
-
-        assert_eq!(
-            ids(&capped(admitted.clone(), &refused, MAX_TURNS)),
-            vec![3, 4, 5]
-        );
-        assert_eq!(
-            ids(&capped(admitted, &BTreeSet::new(), MAX_TURNS)),
-            vec![1, 2, 3]
-        );
     }
 
     /// One hit whose excerpt is `text`.
