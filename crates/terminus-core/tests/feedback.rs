@@ -1536,6 +1536,93 @@ fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
     }
 }
 
+/// A replay fills the cap from below the refused turns (#81).
+///
+/// Five turns, each naming both files, so the shipped thresholds admit every
+/// one wherever it ranks. The same prompt twice under one session: the second
+/// refuses the three turns the first injected, ranked ahead of the two that
+/// remain, and fires on those. Replaying the hook's own records must credit
+/// the second decision with two turns, not none (the cap taken before the
+/// refusals) and not three (the refusals ignored).
+#[test]
+fn replay_credits_the_turns_the_hook_fired_when_stored_refusals_rank_ahead_of_the_cap() {
+    let bench = bench();
+    let project = "project-zeta";
+    let (one, two) = ("/code/zeta/src/anvil.rs", "/code/zeta/src/bellows.rs");
+    let cwd = bench.root.join(project).to_string_lossy().into_owned();
+
+    let turns: Vec<(String, serde_json::Value)> = (0..5)
+        .map(|n| {
+            (
+                format!("2026-08-14T10:0{n}:00.000Z"),
+                serde_json::json!({
+                    "type": "assistant",
+                    "requestId": format!("req_{n}"),
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-opus-5",
+                        "content": [read_call(one), read_call(two)],
+                    },
+                }),
+            )
+        })
+        .collect();
+    let records: Vec<(&str, serde_json::Value)> = turns
+        .iter()
+        .map(|(at, record)| (at.as_str(), record.clone()))
+        .collect();
+    archive_records_at(
+        &bench,
+        "zeta.jsonl",
+        project,
+        "66666666-6666-4666-8666-666666666666",
+        &records,
+    );
+
+    let raw = format!("what changed in {one} and {two}");
+    assert!(bench.submit_as(FIXTURE_SESSION, &cwd, &raw).is_some());
+    assert!(bench.submit_as(FIXTURE_SESSION, &cwd, &raw).is_some());
+
+    // The premise, read off the hook's own records before the pass drains them.
+    let records: Vec<Decision> = bench
+        .records()
+        .into_iter()
+        .filter(|record| record.prompt == raw)
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let (first, second) = (&records[0], &records[1]);
+    assert_eq!(first.injected.len(), prompt::MAX_TURNS, "{first:?}");
+    assert!(!second.injected.is_empty(), "{second:?}");
+    assert!(second.injected.len() < prompt::MAX_TURNS, "{second:?}");
+    let given: Vec<i64> = first.injected.iter().map(|shown| shown.turn_id).collect();
+    let refused: Vec<i64> = second.suppressed.iter().map(|one| one.turn_id).collect();
+    assert_eq!(refused, given, "{second:?}");
+    let place = |turn_id: i64| {
+        second
+            .candidates
+            .iter()
+            .position(|candidate| candidate.turn_id == turn_id)
+            .unwrap_or_else(|| panic!("{turn_id} is not a candidate: {second:?}"))
+    };
+    let last_refused = refused.iter().map(|turn_id| place(*turn_id)).max().unwrap();
+    let first_fired = second
+        .injected
+        .iter()
+        .map(|shown| place(shown.turn_id))
+        .min()
+        .unwrap();
+    assert!(last_refused < first_fired, "{second:?}");
+
+    let labelled = bench.pass();
+    assert_eq!(labelled.feedback.decisions, 2, "{labelled:?}");
+
+    let diff = replayed(&bench, &Thresholds::default());
+    assert_eq!(diff.decisions, 2, "{diff:?}");
+    assert_eq!(diff.changed, Vec::<i64>::new(), "{diff:?}");
+    let credited = first.injected.len() + second.injected.len();
+    assert_eq!(injected_total(&diff), (credited, credited), "{diff:?}");
+}
+
 /// #40: a decision made under the compacted pool replays through the
 /// compacted window and its own dropped set, so `compacted_ranked` moves it,
 /// and decisions recorded as ordinary or of unknown kind replay as they always
