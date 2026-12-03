@@ -1133,6 +1133,7 @@ pub mod visible {
 
     use super::Config;
     use crate::error::Result;
+    use crate::recall::scope::{resolve, Scope};
 
     /// One session a read path may see.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1267,17 +1268,36 @@ pub mod visible {
     }
 
     /// The counts `terminus status` prints, over exactly the visible sessions.
+    ///
+    /// One aggregate statement carrying the scope predicate. Turns are counted
+    /// per session in a scalar subquery and the watermark join is on its primary
+    /// key, so neither multiplies the other's rows.
     pub fn counts(conn: &Connection, config: &Config) -> Result<Counts> {
-        let mut counts = Counts::default();
-        for session in sessions(conn, config)? {
-            counts.sessions += 1;
-            counts.turns += session.turns;
-            if let Some(offset) = session.watermark {
-                counts.watermarks += 1;
-                counts.watermark_bytes += offset;
-            }
+        let scoped = resolve(conn, config, &Scope::Everything)?;
+        if scoped.is_empty() {
+            return Ok(Counts::default());
         }
-        Ok(counts)
+        let mut sql = String::from(
+            "SELECT count(*),
+                    coalesce(sum((SELECT count(*) FROM turns t
+                                   WHERE t.session_key = s.session_key)), 0),
+                    count(w.byte_offset),
+                    coalesce(sum(w.byte_offset), 0)
+             FROM sessions s
+             LEFT JOIN session_meta m ON m.session_key = s.session_key
+             LEFT JOIN watermarks w ON w.transcript_path = s.session_key
+             WHERE 1 = 1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        scoped.push_filter(&mut sql, &mut params);
+        Ok(conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+            Ok(Counts {
+                sessions: r.get(0)?,
+                turns: r.get(1)?,
+                watermarks: r.get(2)?,
+                watermark_bytes: r.get(3)?,
+            })
+        })?)
     }
 
     /// Is a session with these two keys inside an excluded project, under

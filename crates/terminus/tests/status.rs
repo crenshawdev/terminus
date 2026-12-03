@@ -638,6 +638,35 @@ fn status_stops_counting_a_project_excluded_after_it_was_archived() {
     assert_eq!(rows, 1, "exclusion hides a session, it does not delete it");
 }
 
+/// With the root excluded `status` counts nothing, the session that carries no
+/// project included: it is the one nothing else can say is excluded.
+#[test]
+fn status_counts_nothing_with_the_root_excluded_though_a_session_has_no_project() {
+    let bench = bench();
+    let nameless = bench.write(1, "/data/projects/alpha");
+    bench.write(2, "/data/projects/beta");
+
+    assert_eq!(bench.run(&["ingest"]).status.code(), Some(0));
+    bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = NULL, project_pre_worktree = NULL
+             WHERE session_key = ?1",
+            [terminus_core::ingest::path_key(&nameless).unwrap()],
+        )
+        .unwrap();
+    let text = stdout(&bench.run(&["status"]));
+    assert!(text.contains("sessions       2"), "the control: {text}");
+
+    bench.config("exclude = [\"/\"]\n");
+
+    let out = bench.run(&["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("sessions       0"), "{text}");
+    assert!(text.contains("turns          0"), "{text}");
+}
+
 /// A leftover `[provider]` table stops the command, says why and where, and
 /// prints nothing that was written in it.
 #[test]

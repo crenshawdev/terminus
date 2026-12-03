@@ -521,3 +521,53 @@ fn the_core_listing_carries_the_evicted_flag_and_the_first_and_last_turn_times()
         Some("2026-08-12T11:30:00.000Z")
     );
 }
+
+/// With `/` excluded `status`'s counts are zero, though the store holds a session
+/// with no project and one with no meta row. Under any other exclusion both are
+/// counted.
+#[test]
+fn counts_with_the_root_excluded_are_zero_and_other_exclusions_keep_the_unscoped_sessions() {
+    let tree = tree();
+    tree.write(1, "-no-cwd-anywhere", &record(1, None));
+    let orphan = tree.transcript(2, "/data/projects/alpha");
+    assert_eq!(tree.ingest_everything().files_committed, 2);
+    tree.lose_meta(&orphan);
+
+    assert_eq!(tree.counts(&["/"]), visible::Counts::default());
+
+    let kept = tree.counts(&["/data/projects/beta"]);
+    assert_eq!(kept.sessions, 2);
+    assert_eq!(kept.turns, 2);
+    assert_eq!(kept.watermarks, 2);
+}
+
+/// The four numbers are the store's own, over a session of several turns beside a
+/// one-turn session: neither the turn rows nor the watermark rows multiply the
+/// other.
+#[test]
+fn counts_equal_the_store_over_a_session_of_several_turns() {
+    let tree = tree();
+    let cwd = "/data/projects/alpha";
+    let first = record(3, Some(cwd));
+    let second = first
+        .replace("2026-08-12T10:00:03", "2026-08-12T10:05:00")
+        .replace("0000000003", "00000000f1");
+    let third = first
+        .replace("2026-08-12T10:00:03", "2026-08-12T10:10:00")
+        .replace("0000000003", "00000000f2");
+    tree.write(3, &config::encode(cwd), &format!("{first}{second}{third}"));
+    tree.transcript(4, "/data/projects/beta");
+    assert_eq!(tree.ingest_everything().files_committed, 2);
+
+    let conn = tree.conn();
+    let total = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let counts = tree.counts(&[]);
+    assert_eq!(counts.sessions, total("SELECT count(*) FROM sessions"));
+    assert_eq!(counts.turns, total("SELECT count(*) FROM turns"));
+    assert_eq!(counts.turns, 4, "three turns and one");
+    assert_eq!(counts.watermarks, total("SELECT count(*) FROM watermarks"));
+    assert_eq!(
+        counts.watermark_bytes,
+        total("SELECT sum(byte_offset) FROM watermarks")
+    );
+}
