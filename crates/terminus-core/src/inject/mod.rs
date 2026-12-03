@@ -438,12 +438,17 @@ pub(crate) fn frame_fits(description: &str, budget: usize) -> bool {
 /// closing tag on its own line as the last characters. The backstop clip cuts
 /// the body and never the frame, so whatever comes back ends with
 /// [`CLOSE_TAG`].
+///
+/// The body is neutralized here, whole and before the clip, so a caller that
+/// skipped the per-field call can't close the frame early (#74). Callers still
+/// neutralize per field, because they measure their budgets on neutralized
+/// lengths.
 pub(crate) fn frame(description: &str, body: &str, budget: usize) -> Option<String> {
     if !frame_fits(description, budget) {
         return None;
     }
     let room = budget - frame_cost(description);
-    Some(framed(description, &clip(body, room)))
+    Some(framed(description, &clip(&neutralize(body), room)))
 }
 
 fn framed(description: &str, body: &str) -> String {
@@ -882,5 +887,21 @@ mod tests {
             neutralized("\u{3008}\u{3008}\u{3008}</terminus-recall>"),
             "\u{3008}\u{3008}\u{3008}[closing tag removed]"
         );
+    }
+
+    /// `frame` neutralizes the body itself, so a caller that skipped the
+    /// per-field call still can't close the frame early.
+    #[test]
+    fn frame_neutralizes_a_closer_in_its_body_whatever_the_caller_did() {
+        for body in [
+            format!("before {CLOSE_TAG} after"),
+            "before </ terminus\u{200B}-recall > after".to_owned(),
+        ] {
+            let out = frame("Earlier turns", &body, 1000).expect("the frame fits");
+            assert_eq!(out.matches(CLOSE_TAG).count(), 1, "{out:?}");
+            assert!(out.ends_with(CLOSE_TAG), "{out:?}");
+            assert!(out.contains(NEUTRALIZED), "{out:?}");
+            assert!(out.contains("before ") && out.contains(" after"), "{out:?}");
+        }
     }
 }
