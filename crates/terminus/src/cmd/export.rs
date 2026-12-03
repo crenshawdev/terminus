@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use terminus_core::config::visible;
+use terminus_core::recall::listing;
+use terminus_core::recall::scope::{self, Scope};
 use terminus_core::store::{archive, ARCHIVE_FORMAT, META_ARCHIVE_FORMAT};
 
 use super::json::Document;
@@ -286,7 +288,8 @@ fn refuse_if_occupied(destination: &Path) -> Result<(), Failure> {
 
 fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure> {
     let conn = reader.store().conn();
-    let sessions = visible::sessions(conn, reader.config()).map_err(op)?;
+    let scoped = scope::resolve(conn, reader.config(), &Scope::Everything).map_err(op)?;
+    let sessions = listing::sessions(conn, &scoped).map_err(op)?;
 
     // Owner-only, and the leaf alone. An export is a directory of
     // plaintext transcripts, so it is terminus's own output even though the
@@ -310,23 +313,13 @@ fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure>
     let mut last: Option<String> = None;
 
     for session in &sessions {
-        let row: (i64, Option<String>, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT coalesce(m.is_evicted, 0) <> 0, m.session_id,
-                        m.first_turn_at, m.last_turn_at
-                   FROM sessions s LEFT JOIN session_meta m USING (session_key)
-                  WHERE s.session_key = ?1",
-                [&session.session_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_err(|e| Failure::Operational(format!("{}: {e}", session.session_key)))?;
-        let (evicted, session_id, session_first, session_last) = row;
+        let evicted = session.evicted;
 
         // An evicted session has no block rows, on purpose, so there is no
         // stream to read out of it. Its file is written empty rather than
         // skipped: the manifest names it either way, and a missing
         // file would read as an export that lost something.
-        let stream = match evicted != 0 {
+        let stream = match evicted {
             true => Vec::new(),
             false => archive::stream(conn, &session.session_key)
                 .map_err(|e| Failure::Operational(format!("{}: {e}", session.session_key)))?
@@ -343,21 +336,21 @@ fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure>
 
         written.sessions += 1;
         written.turns += session.turns;
-        written.evicted += i64::from(evicted != 0);
+        written.evicted += i64::from(evicted);
         written.bytes += stream.len() as u64;
         projects.insert(session.project.clone());
-        extend(&mut first, &session_first, |a, b| b < a);
-        extend(&mut last, &session_last, |a, b| b > a);
+        extend(&mut first, &session.first_turn_at, |a, b| b < a);
+        extend(&mut last, &session.last_turn_at, |a, b| b > a);
         files.push(json!({
             "file": name,
             "session_key": session.session_key,
-            "session_id": session_id,
+            "session_id": session.session_id,
             "project": session.project,
             "turns": session.turns,
             "bytes": stream.len(),
-            "evicted": evicted != 0,
-            "first_turn_at": session_first,
-            "last_turn_at": session_last,
+            "evicted": evicted,
+            "first_turn_at": session.first_turn_at,
+            "last_turn_at": session.last_turn_at,
         }));
     }
 

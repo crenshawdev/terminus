@@ -805,6 +805,36 @@ fn an_excluded_project_is_in_neither_the_manifest_nor_the_directory() {
     );
 }
 
+/// Excluding `/` is "read nothing": the manifest and no session file, though
+/// the store holds a session with no project and one with no meta row.
+#[test]
+fn excluding_the_root_exports_a_manifest_and_no_session() {
+    let (bench, keys) = stocked();
+    {
+        let conn = bench.conn();
+        conn.execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM session_meta WHERE session_key = ?1",
+            [key_of(&keys[1])],
+        )
+        .unwrap();
+    }
+    bench.config("exclude = [\"/\"]\n");
+    let dest = bench.root.join("export");
+
+    let out = bench.run(&["export", dest.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(document(&out)["data"]["sessions"], 0);
+
+    let doc = manifest(&dest);
+    assert_eq!(doc["files"], serde_json::json!([]), "{doc}");
+    assert_eq!(exported_files(&dest), Vec::<String>::new());
+}
+
 /// A destination that already holds something is refused, and nothing in it
 /// moves.
 ///

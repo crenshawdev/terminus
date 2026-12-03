@@ -31,6 +31,7 @@ pub struct Session {
     /// A sidecar is a session whose `parent_session_key` is set.
     pub sidecar: bool,
     pub evicted: bool,
+    pub session_id: Option<String>,
 }
 
 /// The sessions `scoped` allows, in ingest order.
@@ -48,7 +49,7 @@ pub fn sessions(conn: &Connection, scoped: &Scoped) -> Result<Vec<Session>> {
                 (SELECT w.byte_offset FROM watermarks w
                   WHERE w.transcript_path = s.session_key),
                 m.branch, m.first_turn_at, m.last_turn_at,
-                m.parent_session_key IS NOT NULL, m.is_evicted
+                m.parent_session_key IS NOT NULL, m.is_evicted, m.session_id
          FROM sessions s LEFT JOIN session_meta m ON m.session_key = s.session_key
          WHERE 1 = 1",
     );
@@ -70,6 +71,7 @@ pub fn sessions(conn: &Connection, scoped: &Scoped) -> Result<Vec<Session>> {
             last_turn_at: r.get(8)?,
             sidecar: r.get::<_, i64>(9)? != 0,
             evicted: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            session_id: r.get(11)?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
