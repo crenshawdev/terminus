@@ -1623,6 +1623,51 @@ fn replay_credits_the_turns_the_hook_fired_when_stored_refusals_rank_ahead_of_th
     assert_eq!(injected_total(&diff), (credited, credited), "{diff:?}");
 }
 
+/// A search that fails is an error to a replay, not a silent decision.
+///
+/// Scored as silence it would show up as every label moving, which reads as a
+/// finding about the thresholds. `turns_fts` is dropped through a writable
+/// connection after the session is closed, so the store still opens and every
+/// other table still answers.
+#[test]
+fn a_replay_whose_search_fails_returns_the_error() {
+    let bench = bench();
+    let session = "77777777-7777-4777-8777-777777777777";
+    let project = "project-eta";
+    let file = "/code/eta/src/gantry.rs";
+    let cwd = bench.root.join(project).to_string_lossy().into_owned();
+
+    archive_at(
+        &bench,
+        "eta.jsonl",
+        project,
+        session,
+        &[("2026-08-14T10:00:00.000Z", read_call(file))],
+    );
+    let closed = bench.pass();
+    assert_eq!(closed.outcomes.finalized, 2, "{closed:?}");
+    decide(
+        &bench,
+        session,
+        "2026-08-14T11:00:00.000Z",
+        &cwd,
+        &format!("what happened in {file}"),
+        bench.watermark(),
+        &[],
+        0,
+        &[],
+    );
+
+    let store = Store::open_read_only(&bench.data_dir).unwrap();
+    let diff = replay::replay(&store, &Config::default(), &Thresholds::default()).unwrap();
+    assert_eq!(diff.decisions, 1, "{diff:?}");
+    drop(store);
+
+    bench.conn().execute_batch("DROP TABLE turns_fts").unwrap();
+    let store = Store::open_read_only(&bench.data_dir).unwrap();
+    assert!(replay::replay(&store, &Config::default(), &Thresholds::default()).is_err());
+}
+
 /// #40: a decision made under the compacted pool replays through the
 /// compacted window and its own dropped set, so `compacted_ranked` moves it,
 /// and decisions recorded as ordinary or of unknown kind replay as they always
