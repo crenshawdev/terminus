@@ -131,6 +131,8 @@ pub fn ranges(
             Ok(out)
         })
         .collect();
+    #[cfg(feature = "testkit")]
+    read_log::record(conn, rows.len(), reader.blocks_decompressed());
     Ok(Some(Ranges {
         bytes,
         rows_fetched: rows.len(),
@@ -434,6 +436,70 @@ pub mod block_reads {
 
     #[inline(always)]
     pub(super) fn record(_conn: &Connection, _session_no: i64) {}
+}
+
+/// What [`ranges`] read, per database file: one entry per call that reads.
+///
+/// Keyed by database file like [`block_reads`], because the tests in one binary
+/// run in parallel against stores that all number their sessions from 0. The
+/// log is never cleared: a test takes its own database's totals before and
+/// after the call it measures.
+#[cfg(feature = "testkit")]
+pub mod read_log {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use rusqlite::Connection;
+
+    static LOG: Mutex<Vec<(PathBuf, Totals)>> = Mutex::new(Vec::new());
+
+    /// Block rows fetched and blocks decompressed.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Totals {
+        pub block_rows: usize,
+        pub blocks_decompressed: usize,
+    }
+
+    impl Totals {
+        /// What was read after `earlier` was taken.
+        pub fn since(self, earlier: Totals) -> Totals {
+            Totals {
+                block_rows: self.block_rows - earlier.block_rows,
+                blocks_decompressed: self.blocks_decompressed - earlier.blocks_decompressed,
+            }
+        }
+    }
+
+    fn log() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Totals)>> {
+        // A test that panicked while holding the lock must not fail every
+        // test after it.
+        LOG.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn db_of(conn: &Connection) -> PathBuf {
+        let path = conn.path().map(PathBuf::from).unwrap_or_default();
+        path.canonicalize().unwrap_or(path)
+    }
+
+    pub(super) fn record(conn: &Connection, block_rows: usize, blocks_decompressed: usize) {
+        let totals = Totals {
+            block_rows,
+            blocks_decompressed,
+        };
+        log().push((db_of(conn), totals));
+    }
+
+    /// Everything read so far through connections on `conn`'s database file.
+    pub fn totals(conn: &Connection) -> Totals {
+        let db = db_of(conn);
+        log()
+            .iter()
+            .filter(|(path, _)| *path == db)
+            .fold(Totals::default(), |sum, (_, t)| Totals {
+                block_rows: sum.block_rows + t.block_rows,
+                blocks_decompressed: sum.blocks_decompressed + t.blocks_decompressed,
+            })
+    }
 }
 
 /// Hashes numbered `0..n` with no gap, each 32 bytes.

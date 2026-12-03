@@ -15,6 +15,7 @@ use terminus_core::recall::{
     Window, MAX_CONTEXT_SIDE, MAX_QUERY_TOKENS, MAX_RESULTS,
 };
 use terminus_core::retention::{self, Selection};
+use terminus_core::store::archive::read_log;
 use terminus_core::store::{Store, DB_FILE_NAME};
 use terminus_core::{ingest, reindex, testkit};
 
@@ -1674,6 +1675,58 @@ fn one_session_is_read_once_however_many_hits_it_answered() {
     assert!(covered < response.hits.len(), "no two hits share a row");
     assert_eq!(response.reads.block_rows, covered, "{:?}", response.reads);
     assert_eq!(response.reads.blocks_decompressed, covered);
+}
+
+/// The read log is keyed by database file, so two stores read at the same
+/// moment each see only their own reads.
+#[test]
+fn two_stores_read_at_once_each_see_only_their_own_reads() {
+    const TIMES: usize = 8;
+    let plain = bench();
+    let spanning = bench();
+    spanning.spanning();
+
+    // What one read of each costs, from a first read of its own.
+    let covered = |bench: &Bench, raw: &str| {
+        let conn = bench.conn();
+        let ids: Vec<i64> = answer(&conn, &[], Scope::Everything, raw)
+            .hits
+            .iter()
+            .map(|hit| hit.turn_id)
+            .collect();
+        testkit::covered_blocks(&conn, &ids)
+    };
+    let plain_cost = covered(&plain, "retry budget");
+    let spanning_cost = covered(&spanning, SPANNING_WORD);
+    assert_ne!(plain_cost, spanning_cost, "the two stores must differ");
+
+    let totals = |bench: &Bench| read_log::totals(&bench.conn());
+    let (plain_before, spanning_before) = (totals(&plain), totals(&spanning));
+    std::thread::scope(|scope| {
+        for (bench, raw) in [(&plain, "retry budget"), (&spanning, SPANNING_WORD)] {
+            scope.spawn(move || {
+                let conn = bench.conn();
+                for _ in 0..TIMES {
+                    answer(&conn, &[], Scope::Everything, raw);
+                }
+            });
+        }
+    });
+
+    let plain_moved = totals(&plain).since(plain_before);
+    let spanning_moved = totals(&spanning).since(spanning_before);
+    assert_eq!(
+        plain_moved.block_rows,
+        plain_cost * TIMES,
+        "{plain_moved:?}"
+    );
+    assert_eq!(plain_moved.blocks_decompressed, plain_cost * TIMES);
+    assert_eq!(
+        spanning_moved.block_rows,
+        spanning_cost * TIMES,
+        "{spanning_moved:?}"
+    );
+    assert_eq!(spanning_moved.blocks_decompressed, spanning_cost * TIMES);
 }
 
 /// Block reads for excerpts: a turn inside one block of a session of three or
