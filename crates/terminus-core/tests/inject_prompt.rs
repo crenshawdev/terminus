@@ -1045,3 +1045,169 @@ fn a_closing_tag_planted_in_a_firing_turn_is_neutralized() {
         }
     }
 }
+
+/// A repository, a worktree of it and an unrelated project, each archived with a
+/// `Read` of a file of its own. Returns the three working directories and the
+/// three files.
+struct Reach {
+    repo: String,
+    worktree: String,
+    other: String,
+    repo_file: String,
+    worktree_file: String,
+}
+
+fn reach(bench: &Bench) -> Reach {
+    let repo = bench.root.join("reach-repo");
+    let worktree = repo.join(".claude/worktrees/wt-a");
+    let other = bench.root.join("reach-other");
+    let repo_file = format!("{}/src/aurora.rs", repo.to_string_lossy());
+    let worktree_file = format!("{}/src/borealis.rs", repo.to_string_lossy());
+    let other_file = format!("{}/src/corona.rs", other.to_string_lossy());
+
+    // Names of three different lengths, which `archive` turns into three sessions.
+    bench.archive("repo.jsonl", "reach-repo", vec![read(&repo_file)]);
+    bench.archive(
+        "worktree.jsonl",
+        "reach-repo/.claude/worktrees/wt-a",
+        vec![read(&worktree_file)],
+    );
+    bench.archive("other-one.jsonl", "reach-other", vec![read(&other_file)]);
+
+    Reach {
+        repo: repo.to_string_lossy().into_owned(),
+        worktree: worktree.to_string_lossy().into_owned(),
+        other: other.to_string_lossy().into_owned(),
+        repo_file,
+        worktree_file,
+    }
+}
+
+/// The session each turn that fired belongs to, by transcript name.
+fn fired_sessions(bench: &Bench, fired: &prompt::Fired) -> Vec<String> {
+    let conn = bench.conn();
+    fired
+        .hits
+        .iter()
+        .map(|hit| {
+            conn.query_row(
+                "SELECT session_key FROM turns WHERE id = ?1",
+                [hit.turn_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// What `would_fire` answers to `prompt` from `cwd`, under a `session_id` of its
+/// own and a config excluding `exclusions`.
+fn fired_under(
+    bench: &Bench,
+    exclusions: &[&str],
+    session: &str,
+    cwd: &str,
+    prompt: &str,
+) -> prompt::Fired {
+    let config = Config::from_parts(
+        Vec::new(),
+        exclusions.iter().map(|e| (*e).to_owned()).collect(),
+    );
+    prompt::would_fire(
+        &bench.data_dir,
+        &config,
+        &bench.payload_of(session, cwd, prompt),
+    )
+}
+
+/// A turn whose session is excluded only under its worktree key stays out of the
+/// injection, while the repository's own turn, asked the same way, still fires.
+/// The whole project is not excluded, so the hook does not stop at the `cwd`:
+/// the predicate in the search is what keeps the turn out. Another project's
+/// `cwd` is never answered from the repository either.
+#[test]
+fn a_turn_excluded_by_its_worktree_key_or_from_another_project_is_not_injected() {
+    let bench = bench();
+    let r = reach(&bench);
+    let ask_worktree = format!("what is in {}", r.worktree_file);
+    let ask_repo = format!("what is in {}", r.repo_file);
+
+    // The control: with nothing excluded each file fires on the turn that read it.
+    let fired = fired_under(
+        &bench,
+        &[],
+        "55555555-0000-4000-8000-000000000001",
+        &r.repo,
+        &ask_worktree,
+    );
+    assert_eq!(fired_sessions(&bench, &fired).len(), 1, "{fired:?}");
+    assert!(fired_sessions(&bench, &fired)[0].ends_with("worktree.jsonl"));
+
+    // The worktree path excluded: the same prompt fires on nothing.
+    let fired = fired_under(
+        &bench,
+        &[&r.worktree],
+        "55555555-0000-4000-8000-000000000002",
+        &r.repo,
+        &ask_worktree,
+    );
+    assert!(fired.hits.is_empty(), "{fired:?}");
+
+    // The repository's own session is still there to fire.
+    let fired = fired_under(
+        &bench,
+        &[&r.worktree],
+        "55555555-0000-4000-8000-000000000003",
+        &r.repo,
+        &ask_repo,
+    );
+    let sessions = fired_sessions(&bench, &fired);
+    assert_eq!(sessions.len(), 1, "{fired:?}");
+    assert!(sessions[0].ends_with("repo.jsonl"), "{sessions:?}");
+
+    // The same files named from another project's directory fire on nothing.
+    for (n, ask) in [&ask_repo, &ask_worktree].into_iter().enumerate() {
+        let fired = fired_under(
+            &bench,
+            &[],
+            &format!("55555555-0000-4000-8000-00000000001{n}"),
+            &r.other,
+            ask,
+        );
+        assert!(fired.hits.is_empty(), "{fired:?}");
+    }
+}
+
+/// Excluding the filesystem root reads nothing: the library seam finds no turn
+/// and the hook emits nothing, whatever the prompt names.
+#[test]
+fn nothing_is_injected_with_the_root_excluded() {
+    let bench = bench();
+    let r = reach(&bench);
+    let ask = format!("what is in {}", r.repo_file);
+
+    let control = fired_under(
+        &bench,
+        &[],
+        "55555555-0000-4000-8000-000000000021",
+        &r.repo,
+        &ask,
+    );
+    assert_eq!(control.hits.len(), 1, "{control:?}");
+
+    let fired = fired_under(
+        &bench,
+        &["/"],
+        "55555555-0000-4000-8000-000000000022",
+        &r.repo,
+        &ask,
+    );
+    assert!(fired.hits.is_empty(), "{fired:?}");
+
+    let config = Config::from_parts(Vec::new(), vec!["/".to_owned()]);
+    let payload = bench.payload_of("55555555-0000-4000-8000-000000000023", &r.repo, &ask);
+    assert_eq!(
+        prompt::user_prompt_submit(&bench.data_dir, &config, &payload),
+        None
+    );
+}
