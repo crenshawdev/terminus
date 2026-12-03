@@ -1135,21 +1135,6 @@ pub mod visible {
     use crate::error::Result;
     use crate::recall::scope::{resolve, Scope};
 
-    /// One session a read path may see.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct Session {
-        /// The transcript's path below its project folder, such as
-        /// `<uuid>.jsonl`, which is what `sessions` is keyed on.
-        pub session_key: String,
-        pub session_no: i64,
-        pub project: Option<String>,
-        pub project_pre_worktree: Option<String>,
-        /// Turn rows this session contributed.
-        pub turns: i64,
-        /// The byte offset ingest will resume from, when one is recorded.
-        pub watermark: Option<i64>,
-    }
-
     /// What the visible sessions add up to.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Counts {
@@ -1158,45 +1143,6 @@ pub mod visible {
         pub watermarks: i64,
         /// Bytes those watermarks cover.
         pub watermark_bytes: i64,
-    }
-
-    /// Every session the config does not exclude, in ingest order.
-    ///
-    /// A `LEFT JOIN`, so a session archived without a `session_meta` row is
-    /// still listed rather than silently dropped: `terminus verify` is what
-    /// reports that damage, and a read path that hid it would hide the evidence.
-    pub fn sessions(conn: &Connection, config: &Config) -> Result<Vec<Session>> {
-        let mut statement = conn.prepare(
-            "SELECT s.session_key, s.session_no, m.project, m.project_pre_worktree,
-                    (SELECT count(*) FROM turns t WHERE t.session_key = s.session_key),
-                    (SELECT w.byte_offset FROM watermarks w
-                      WHERE w.transcript_path = s.session_key)
-             FROM sessions s LEFT JOIN session_meta m USING (session_key)
-             ORDER BY s.session_no",
-        )?;
-        let rows = statement.query_map([], |r| {
-            Ok(Session {
-                session_key: r.get(0)?,
-                session_no: r.get(1)?,
-                project: r.get(2)?,
-                project_pre_worktree: r.get(3)?,
-                turns: r.get(4)?,
-                watermark: r.get(5)?,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for session in rows {
-            let session = session?;
-            if !is_excluded(
-                config,
-                session.project.as_deref(),
-                session.project_pre_worktree.as_deref(),
-            ) {
-                out.push(session);
-            }
-        }
-        Ok(out)
     }
 
     /// One distinct pair of project keys the archive carries, and what the
@@ -1225,14 +1171,14 @@ pub mod visible {
     /// Every distinct project key the archive carries, and which of them the
     /// config excludes.
     ///
-    /// This is the projection a read path scopes and filters on, and
-    /// [`sessions`] is not. Measured on a synthetic store shaped like the real
-    /// one - 2,000 sessions, 250,000 turns, warm - `sessions()` costs 6.2-6.8
-    /// ms because of its per-session `count(*)` on `turns` plus the watermark
-    /// lookup, against 0.56-0.58 ms for the same join projecting only
-    /// `project`. The injection's whole budget is single-digit milliseconds, so
-    /// a search that paid for a turn count it never reads would spend the
-    /// budget before the FTS query started and the cost would look like search.
+    /// This is the projection a read path scopes and filters on. Measured on a
+    /// synthetic store shaped like the real one - 2,000 sessions, 250,000 turns,
+    /// warm - a listing with a per-session `count(*)` on `turns` plus the
+    /// watermark lookup costs 6.2-6.8 ms, against 0.56-0.58 ms for the same join
+    /// projecting only `project`. The injection's whole budget is single-digit
+    /// milliseconds, so a search that paid for a turn count it never reads would
+    /// spend the budget before the FTS query started and the cost would look
+    /// like search.
     ///
     /// Read off `session_meta` alone. A session with no meta row carries no
     /// project key to scope on, so it contributes no row here - and it stays
