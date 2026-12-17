@@ -18,12 +18,12 @@
 //! Every other surface is cut from a projection of the record, and the
 //! projection drops every key, so a value stored under `api_token` in a tool's
 //! input, in a `toolUseResult` or in an attachment arrives with no name beside
-//! it and rules 3 to 6 never see it (#62). [`Redaction::apply_record`] runs
-//! first, on the parsed record and only with the knob on: it walks those three
-//! subtrees as deep as the projection reads them and replaces each string held
-//! directly under a [`SECRET_NAMES`] key with [`REDACTED`], which is rule 4's
-//! test, so an excerpt loses what a `recall_get` body loses. The index is built
-//! from the same projection without this step, so search still finds the turn.
+//! it and rules 3 to 6 never see it (#62). [`Redaction::key_policy`] hands the
+//! projection the answer, and only with the knob on: as the projection walks
+//! those three subtrees it replaces each string held directly under a
+//! [`SECRET_NAMES`] key with [`REDACTED`], which is rule 4's test, so an excerpt
+//! loses what a `recall_get` body loses. The index is built from plain
+//! `project`, with no policy, so search still finds the turn.
 //!
 //! # The rules, and why each one is here
 //!
@@ -65,9 +65,10 @@
 //!    provider not on it. After rules 3 to 6, so `Authorization: Bearer sk-...`
 //!    keeps rule 3's marker. Marker: [`REDACTED_SK_KEY`].
 //!
-//! Before any of them, on every surface but `recall_get`, the keyed-value step
-//! above replaces a string under a secret-named key in a tool's input, a
-//! `toolUseResult` or an attachment. Marker: [`REDACTED`].
+//! Before any of them, on every surface but `recall_get`, the projection
+//! replaces a string under a secret-named key in a tool's input, a
+//! `toolUseResult` or an attachment, under the policy above. Marker:
+//! [`REDACTED`].
 //!
 //! Every one of them leaves a marker naming what went. A projection that came
 //! back silently shorter would leave a reader unable to tell filtering from a
@@ -123,6 +124,7 @@
 use std::borrow::Cow;
 
 use crate::config::{Config, REDACTED};
+use crate::index::text::KeyPolicy;
 
 /// The name fragments that make a value a secret, matched case-insensitively
 /// as substrings.
@@ -291,70 +293,23 @@ impl Redaction {
         }
     }
 
-    /// One parsed record with its keyed secrets replaced, ready to be projected.
+    /// What the projection does about a key's name under this redaction.
     ///
     /// The projection drops every key, so a value stored under `api_token` in a
     /// tool's input reaches the rules with no name beside it and none of them
-    /// can see it (#62). This runs first, over the three subtrees whose keys
-    /// the projection drops: each `tool_use` block's `input`, `toolUseResult`
-    /// and `attachment`. A string directly under a key [`is_secret_name`]
-    /// accepts becomes [`REDACTED`], which is rule 4's test, so an excerpt
-    /// loses exactly what a `recall_get` body loses. Anything else under such a
-    /// key is walked into rather than replaced.
+    /// can see it (#62). With the knob on, the policy takes a string held
+    /// directly under a key [`is_secret_name`] accepts and puts [`REDACTED`] in
+    /// its place, which is rule 4's test, so an excerpt loses exactly what a
+    /// `recall_get` body loses. With it off, the policy replaces nothing.
     ///
-    /// Borrowed when the knob is off. When it is on and nothing matched, the
-    /// copy equals the record it was made from.
-    pub fn apply_record<'r>(&self, record: &'r serde_json::Value) -> Cow<'r, serde_json::Value> {
-        if !self.on {
-            return Cow::Borrowed(record);
+    /// The subtrees it applies to are the projection's own, and no walk of the
+    /// record lives here.
+    pub fn key_policy(&self) -> KeyPolicy {
+        if self.on {
+            KeyPolicy::new(is_secret_name, REDACTED)
+        } else {
+            KeyPolicy::none()
         }
-        let mut record = record.clone();
-        if let Some(blocks) = record
-            .pointer_mut("/message/content")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for block in blocks {
-                if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use") {
-                    if let Some(input) = block.get_mut("input") {
-                        redact_keyed_values(input, 0);
-                    }
-                }
-            }
-        }
-        for subtree in ["toolUseResult", "attachment"] {
-            if let Some(value) = record.get_mut(subtree) {
-                redact_keyed_values(value, 0);
-            }
-        }
-        Cow::Owned(record)
-    }
-}
-
-/// Replace every string held directly under a secret-named key in `value`.
-///
-/// Depth is counted the way the projection counts it and stops where it stops,
-/// at [`MAX_DEPTH`](crate::index::text::MAX_DEPTH), so hostile nesting cannot
-/// recurse without limit.
-fn redact_keyed_values(value: &mut serde_json::Value, depth: usize) {
-    if depth >= crate::index::text::MAX_DEPTH {
-        return;
-    }
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, item) in map {
-                if item.is_string() && is_secret_name(key) {
-                    *item = serde_json::Value::String(REDACTED.to_owned());
-                } else {
-                    redact_keyed_values(item, depth + 1);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_keyed_values(item, depth + 1);
-            }
-        }
-        _ => {}
     }
 }
 

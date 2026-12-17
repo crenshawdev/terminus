@@ -16,6 +16,7 @@ use rusqlite::Connection;
 use terminus_core::config::Config;
 use terminus_core::inject::{self, prompt, Payload};
 use terminus_core::recall::EntityMatch;
+use terminus_core::store::archive::read_log::{self, Totals};
 use terminus_core::store::DB_FILE_NAME;
 use terminus_core::{ingest, testkit};
 
@@ -114,11 +115,20 @@ impl Bench {
 
     /// The turns one prompt fires on, at the default config.
     fn fired(&self, cwd: &str, prompt: &str) -> prompt::Fired {
-        prompt::select(
+        prompt::would_fire(
             &self.data_dir,
             &Config::default(),
             &self.payload(cwd, prompt),
         )
+    }
+
+    /// [`Bench::fired`], with how far the read log's totals for this store moved
+    /// across it.
+    fn fired_reading(&self, cwd: &str, prompt: &str) -> (prompt::Fired, Totals) {
+        let conn = self.conn();
+        let before = read_log::totals(&conn);
+        let fired = self.fired(cwd, prompt);
+        (fired, read_log::totals(&conn).since(before))
     }
 
     /// Archive one session of hand-written records through the ordinary ingest
@@ -372,7 +382,7 @@ fn a_prompt_naming_a_stored_path_fires_on_the_turn_that_stored_it() {
     let bench = bench();
     let cwd = bench.project();
 
-    let fired = bench.fired(&cwd, &format!("what changed in {RELATIVE}"));
+    let (fired, read) = bench.fired_reading(&cwd, &format!("what changed in {RELATIVE}"));
     assert_eq!(fired.hits.len(), 1, "{fired:?}");
     assert_eq!(
         tool_of(&bench.conn(), fired.hits[0].turn_id).as_deref(),
@@ -384,12 +394,12 @@ fn a_prompt_naming_a_stored_path_fires_on_the_turn_that_stored_it() {
         !fired.hits[0].excerpt.is_empty(),
         "a turn injected with no text under it says nothing"
     );
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 
     // The same prompt with the path taken out of it fires on nothing.
-    let silent = bench.fired(&cwd, "what changed");
+    let (silent, read) = bench.fired_reading(&cwd, "what changed");
     assert!(silent.hits.is_empty(), "{silent:?}");
-    assert_eq!(silent.reads, Default::default());
+    assert_eq!(read, Default::default());
 }
 
 /// At the library seam, a file Claude read is never handed back as the file's
@@ -489,7 +499,7 @@ fn a_read_result_is_never_injected_but_the_read_still_fires() {
         "the Read tool-call turn was not injected: {text}"
     );
 
-    let fired = prompt::select(
+    let fired = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &bench.payload_of("33333333-0000-4000-8000-000000000002", &cwd, raw),
@@ -518,13 +528,12 @@ fn a_free_text_only_match_fires_on_nothing_and_reads_no_block() {
     );
 
     let raw = "is widgetFactory still the one we settled on";
-    let fired = bench.fired(&cwd, raw);
+    let (fired, read) = bench.fired_reading(&cwd, raw);
     assert!(fired.hits.is_empty(), "{fired:?}");
     assert_eq!(
-        fired.reads,
+        read,
         Default::default(),
-        "a prompt that injected nothing read a block: {:?}",
-        fired.reads
+        "a prompt that injected nothing read a block: {read:?}"
     );
 
     // The falsifying half: the search really does return that turn, so what
@@ -557,28 +566,24 @@ fn at_most_three_turns_are_ever_injected() {
         "fewer than four turns qualify, so a cap of three proves nothing: {qualified:?}"
     );
 
-    let fired = bench.fired(&cwd, raw);
+    let (fired, read) = bench.fired_reading(&cwd, raw);
     assert_eq!(fired.hits.len(), prompt::MAX_TURNS, "{fired:?}");
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 }
 
 /// The fired turns' reads fetched exactly the block rows those turns cover,
 /// and decompressed each of them once.
-fn assert_reads_cover(bench: &Bench, fired: &prompt::Fired) {
+fn assert_reads_cover(bench: &Bench, fired: &prompt::Fired, read: Totals) {
     let ids: Vec<i64> = fired.hits.iter().map(|hit| hit.turn_id).collect();
     let covered = testkit::covered_blocks(&bench.conn(), &ids);
     assert!(covered > 0, "{fired:?}");
-    assert_eq!(fired.reads.block_rows, covered, "{:?}", fired.reads);
-    assert_eq!(
-        fired.reads.blocks_decompressed, covered,
-        "{:?}",
-        fired.reads
-    );
+    assert_eq!(read.block_rows, covered, "{read:?}");
+    assert_eq!(read.blocks_decompressed, covered, "{read:?}");
 }
 
 /// The ranked hits one prompt's candidates return, with no threshold applied.
 ///
-/// The test's own copy of what `select` runs, so an assertion can be made about
+/// The test's own copy of what `would_fire` runs, so an assertion can be made about
 /// where a turn RANKED as well as about whether it fired.
 fn ranked(
     bench: &Bench,
@@ -670,7 +675,7 @@ fn two_entities_on_one_turn_fire_from_below_the_top_three() {
         .map(|(_, hit)| hit.turn_id)
         .expect("no single-entity turn below the top three");
 
-    let fired = bench.fired(&cwd, &raw);
+    let (fired, read) = bench.fired_reading(&cwd, &raw);
     let injected: Vec<i64> = fired.hits.iter().map(|hit| hit.turn_id).collect();
     assert_eq!(
         injected,
@@ -678,7 +683,7 @@ fn two_entities_on_one_turn_fire_from_below_the_top_three() {
         "the corroborated turn is the whole of what should have fired"
     );
     assert!(!injected.contains(&single));
-    assert_reads_cover(&bench, &fired);
+    assert_reads_cover(&bench, &fired, read);
 }
 
 /// A config whose `[injection] prompt_chars` is what the test says, loaded
@@ -712,7 +717,7 @@ fn the_injected_text_names_the_turn_and_the_day_and_repeats_itself() {
 
     let text = prompt::user_prompt_submit(&bench.data_dir, &Config::default(), &payload)
         .expect("the prompt names a path the archive stored");
-    let fired = prompt::select(
+    let fired = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &bench.payload_of("11111111-0000-4000-8000-000000000002", &cwd, &raw),
@@ -1039,4 +1044,170 @@ fn a_closing_tag_planted_in_a_firing_turn_is_neutralized() {
             }
         }
     }
+}
+
+/// A repository, a worktree of it and an unrelated project, each archived with a
+/// `Read` of a file of its own. Returns the three working directories and the
+/// three files.
+struct Reach {
+    repo: String,
+    worktree: String,
+    other: String,
+    repo_file: String,
+    worktree_file: String,
+}
+
+fn reach(bench: &Bench) -> Reach {
+    let repo = bench.root.join("reach-repo");
+    let worktree = repo.join(".claude/worktrees/wt-a");
+    let other = bench.root.join("reach-other");
+    let repo_file = format!("{}/src/aurora.rs", repo.to_string_lossy());
+    let worktree_file = format!("{}/src/borealis.rs", repo.to_string_lossy());
+    let other_file = format!("{}/src/corona.rs", other.to_string_lossy());
+
+    // Names of three different lengths, which `archive` turns into three sessions.
+    bench.archive("repo.jsonl", "reach-repo", vec![read(&repo_file)]);
+    bench.archive(
+        "worktree.jsonl",
+        "reach-repo/.claude/worktrees/wt-a",
+        vec![read(&worktree_file)],
+    );
+    bench.archive("other-one.jsonl", "reach-other", vec![read(&other_file)]);
+
+    Reach {
+        repo: repo.to_string_lossy().into_owned(),
+        worktree: worktree.to_string_lossy().into_owned(),
+        other: other.to_string_lossy().into_owned(),
+        repo_file,
+        worktree_file,
+    }
+}
+
+/// The session each turn that fired belongs to, by transcript name.
+fn fired_sessions(bench: &Bench, fired: &prompt::Fired) -> Vec<String> {
+    let conn = bench.conn();
+    fired
+        .hits
+        .iter()
+        .map(|hit| {
+            conn.query_row(
+                "SELECT session_key FROM turns WHERE id = ?1",
+                [hit.turn_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// What `would_fire` answers to `prompt` from `cwd`, under a `session_id` of its
+/// own and a config excluding `exclusions`.
+fn fired_under(
+    bench: &Bench,
+    exclusions: &[&str],
+    session: &str,
+    cwd: &str,
+    prompt: &str,
+) -> prompt::Fired {
+    let config = Config::from_parts(
+        Vec::new(),
+        exclusions.iter().map(|e| (*e).to_owned()).collect(),
+    );
+    prompt::would_fire(
+        &bench.data_dir,
+        &config,
+        &bench.payload_of(session, cwd, prompt),
+    )
+}
+
+/// A turn whose session is excluded only under its worktree key stays out of the
+/// injection, while the repository's own turn, asked the same way, still fires.
+/// The whole project is not excluded, so the hook does not stop at the `cwd`:
+/// the predicate in the search is what keeps the turn out. Another project's
+/// `cwd` is never answered from the repository either.
+#[test]
+fn a_turn_excluded_by_its_worktree_key_or_from_another_project_is_not_injected() {
+    let bench = bench();
+    let r = reach(&bench);
+    let ask_worktree = format!("what is in {}", r.worktree_file);
+    let ask_repo = format!("what is in {}", r.repo_file);
+
+    // The control: with nothing excluded each file fires on the turn that read it.
+    let fired = fired_under(
+        &bench,
+        &[],
+        "55555555-0000-4000-8000-000000000001",
+        &r.repo,
+        &ask_worktree,
+    );
+    assert_eq!(fired_sessions(&bench, &fired).len(), 1, "{fired:?}");
+    assert!(fired_sessions(&bench, &fired)[0].ends_with("worktree.jsonl"));
+
+    // The worktree path excluded: the same prompt fires on nothing.
+    let fired = fired_under(
+        &bench,
+        &[&r.worktree],
+        "55555555-0000-4000-8000-000000000002",
+        &r.repo,
+        &ask_worktree,
+    );
+    assert!(fired.hits.is_empty(), "{fired:?}");
+
+    // The repository's own session is still there to fire.
+    let fired = fired_under(
+        &bench,
+        &[&r.worktree],
+        "55555555-0000-4000-8000-000000000003",
+        &r.repo,
+        &ask_repo,
+    );
+    let sessions = fired_sessions(&bench, &fired);
+    assert_eq!(sessions.len(), 1, "{fired:?}");
+    assert!(sessions[0].ends_with("repo.jsonl"), "{sessions:?}");
+
+    // The same files named from another project's directory fire on nothing.
+    for (n, ask) in [&ask_repo, &ask_worktree].into_iter().enumerate() {
+        let fired = fired_under(
+            &bench,
+            &[],
+            &format!("55555555-0000-4000-8000-00000000001{n}"),
+            &r.other,
+            ask,
+        );
+        assert!(fired.hits.is_empty(), "{fired:?}");
+    }
+}
+
+/// Excluding the filesystem root reads nothing: the library seam finds no turn
+/// and the hook emits nothing, whatever the prompt names.
+#[test]
+fn nothing_is_injected_with_the_root_excluded() {
+    let bench = bench();
+    let r = reach(&bench);
+    let ask = format!("what is in {}", r.repo_file);
+
+    let control = fired_under(
+        &bench,
+        &[],
+        "55555555-0000-4000-8000-000000000021",
+        &r.repo,
+        &ask,
+    );
+    assert_eq!(control.hits.len(), 1, "{control:?}");
+
+    let fired = fired_under(
+        &bench,
+        &["/"],
+        "55555555-0000-4000-8000-000000000022",
+        &r.repo,
+        &ask,
+    );
+    assert!(fired.hits.is_empty(), "{fired:?}");
+
+    let config = Config::from_parts(Vec::new(), vec!["/".to_owned()]);
+    let payload = bench.payload_of("55555555-0000-4000-8000-000000000023", &r.repo, &ask);
+    assert_eq!(
+        prompt::user_prompt_submit(&bench.data_dir, &config, &payload),
+        None
+    );
 }

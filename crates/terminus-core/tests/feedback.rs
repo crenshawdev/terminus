@@ -1442,7 +1442,7 @@ fn replay_never_credits_a_tool_result_the_hook_refuses() {
     );
     bench.pass();
 
-    let live = prompt::select(
+    let live = prompt::would_fire(
         &bench.data_dir,
         &Config::default(),
         &Payload {
@@ -1464,7 +1464,7 @@ fn replay_never_credits_a_tool_result_the_hook_refuses() {
 ///
 /// One Read naming the file, replayed at the default budget and at 200, with
 /// the budget loaded from `terminus.toml` the way the binary loads it. Each
-/// replay matches what `prompt::select` gives under the same config.
+/// replay matches what `prompt::would_fire` gives under the same config.
 #[test]
 fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
     let bench = bench();
@@ -1518,7 +1518,7 @@ fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
 
     let store = Store::open_read_only(&bench.data_dir).unwrap();
     for (config, expected) in [(Config::default(), 1), (small, 0)] {
-        let live = prompt::select(
+        let live = prompt::would_fire(
             &bench.data_dir,
             &config,
             &Payload {
@@ -1534,6 +1534,138 @@ fn replay_credits_nothing_when_the_budget_cannot_hold_the_frame() {
         assert_eq!(injected_total(&diff).1, expected, "{diff:?}");
         assert_eq!(injected_total(&diff).1, live.hits.len(), "{live:?}");
     }
+}
+
+/// A replay fills the cap from below the refused turns (#81).
+///
+/// Five turns, each naming both files, so the shipped thresholds admit every
+/// one wherever it ranks. The same prompt twice under one session: the second
+/// refuses the three turns the first injected, ranked ahead of the two that
+/// remain, and fires on those. Replaying the hook's own records must credit
+/// the second decision with two turns, not none (the cap taken before the
+/// refusals) and not three (the refusals ignored).
+#[test]
+fn replay_credits_the_turns_the_hook_fired_when_stored_refusals_rank_ahead_of_the_cap() {
+    let bench = bench();
+    let project = "project-zeta";
+    let (one, two) = ("/code/zeta/src/anvil.rs", "/code/zeta/src/bellows.rs");
+    let cwd = bench.root.join(project).to_string_lossy().into_owned();
+
+    let turns: Vec<(String, serde_json::Value)> = (0..5)
+        .map(|n| {
+            (
+                format!("2026-08-14T10:0{n}:00.000Z"),
+                serde_json::json!({
+                    "type": "assistant",
+                    "requestId": format!("req_{n}"),
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-opus-5",
+                        "content": [read_call(one), read_call(two)],
+                    },
+                }),
+            )
+        })
+        .collect();
+    let records: Vec<(&str, serde_json::Value)> = turns
+        .iter()
+        .map(|(at, record)| (at.as_str(), record.clone()))
+        .collect();
+    archive_records_at(
+        &bench,
+        "zeta.jsonl",
+        project,
+        "66666666-6666-4666-8666-666666666666",
+        &records,
+    );
+
+    let raw = format!("what changed in {one} and {two}");
+    assert!(bench.submit_as(FIXTURE_SESSION, &cwd, &raw).is_some());
+    assert!(bench.submit_as(FIXTURE_SESSION, &cwd, &raw).is_some());
+
+    // The premise, read off the hook's own records before the pass drains them.
+    let records: Vec<Decision> = bench
+        .records()
+        .into_iter()
+        .filter(|record| record.prompt == raw)
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let (first, second) = (&records[0], &records[1]);
+    assert_eq!(first.injected.len(), prompt::MAX_TURNS, "{first:?}");
+    assert!(!second.injected.is_empty(), "{second:?}");
+    assert!(second.injected.len() < prompt::MAX_TURNS, "{second:?}");
+    let given: Vec<i64> = first.injected.iter().map(|shown| shown.turn_id).collect();
+    let refused: Vec<i64> = second.suppressed.iter().map(|one| one.turn_id).collect();
+    assert_eq!(refused, given, "{second:?}");
+    let place = |turn_id: i64| {
+        second
+            .candidates
+            .iter()
+            .position(|candidate| candidate.turn_id == turn_id)
+            .unwrap_or_else(|| panic!("{turn_id} is not a candidate: {second:?}"))
+    };
+    let last_refused = refused.iter().map(|turn_id| place(*turn_id)).max().unwrap();
+    let first_fired = second
+        .injected
+        .iter()
+        .map(|shown| place(shown.turn_id))
+        .min()
+        .unwrap();
+    assert!(last_refused < first_fired, "{second:?}");
+
+    let labelled = bench.pass();
+    assert_eq!(labelled.feedback.decisions, 2, "{labelled:?}");
+
+    let diff = replayed(&bench, &Thresholds::default());
+    assert_eq!(diff.decisions, 2, "{diff:?}");
+    assert_eq!(diff.changed, Vec::<i64>::new(), "{diff:?}");
+    let credited = first.injected.len() + second.injected.len();
+    assert_eq!(injected_total(&diff), (credited, credited), "{diff:?}");
+}
+
+/// A search that fails is an error to a replay, not a silent decision.
+///
+/// Scored as silence it would show up as every label moving, which reads as a
+/// finding about the thresholds. `turns_fts` is dropped through a writable
+/// connection after the session is closed, so the store still opens and every
+/// other table still answers.
+#[test]
+fn a_replay_whose_search_fails_returns_the_error() {
+    let bench = bench();
+    let session = "77777777-7777-4777-8777-777777777777";
+    let project = "project-eta";
+    let file = "/code/eta/src/gantry.rs";
+    let cwd = bench.root.join(project).to_string_lossy().into_owned();
+
+    archive_at(
+        &bench,
+        "eta.jsonl",
+        project,
+        session,
+        &[("2026-08-14T10:00:00.000Z", read_call(file))],
+    );
+    let closed = bench.pass();
+    assert_eq!(closed.outcomes.finalized, 2, "{closed:?}");
+    decide(
+        &bench,
+        session,
+        "2026-08-14T11:00:00.000Z",
+        &cwd,
+        &format!("what happened in {file}"),
+        bench.watermark(),
+        &[],
+        0,
+        &[],
+    );
+
+    let store = Store::open_read_only(&bench.data_dir).unwrap();
+    let diff = replay::replay(&store, &Config::default(), &Thresholds::default()).unwrap();
+    assert_eq!(diff.decisions, 1, "{diff:?}");
+    drop(store);
+
+    bench.conn().execute_batch("DROP TABLE turns_fts").unwrap();
+    let store = Store::open_read_only(&bench.data_dir).unwrap();
+    assert!(replay::replay(&store, &Config::default(), &Thresholds::default()).is_err());
 }
 
 /// #40: a decision made under the compacted pool replays through the

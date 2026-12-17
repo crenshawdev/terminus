@@ -20,12 +20,6 @@ pub struct Ranges {
     /// One entry per range asked for, in the same order. A range that would
     /// not read fails alone.
     pub bytes: Vec<Result<Vec<u8>>>,
-    /// Block rows fetched from the database, each once however many ranges
-    /// need it.
-    pub rows_fetched: usize,
-    /// Blocks decompressed to cut every range, each once however many ranges
-    /// need it.
-    pub blocks_decompressed: usize,
 }
 
 /// Read `(stream_offset, byte_len)` ranges out of one session, fetching and
@@ -55,11 +49,7 @@ pub fn ranges(
                     })
                 })
                 .collect();
-            return Ok(Some(Ranges {
-                bytes,
-                rows_fetched: 0,
-                blocks_decompressed: 0,
-            }));
+            return Ok(Some(Ranges { bytes }));
         }
     };
 
@@ -131,11 +121,9 @@ pub fn ranges(
             Ok(out)
         })
         .collect();
-    Ok(Some(Ranges {
-        bytes,
-        rows_fetched: rows.len(),
-        blocks_decompressed: reader.blocks_decompressed(),
-    }))
+    #[cfg(feature = "testkit")]
+    read_log::record(conn, rows.len(), reader.blocks_decompressed());
+    Ok(Some(Ranges { bytes }))
 }
 
 /// One session's whole uncompressed stream, from every row in `block_no`
@@ -216,18 +204,6 @@ pub fn rows(conn: &Connection, session_key: &str) -> Result<Vec<Row>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Every session's stored archive bytes, by `session_key`: the sum of its
-/// block rows' lengths.
-pub fn stored_bytes(conn: &Connection) -> Result<BTreeMap<String, i64>> {
-    let mut statement = conn.prepare(
-        "SELECT s.session_key, coalesce(sum(length(b.bytes)), 0)
-           FROM sessions s LEFT JOIN blocks b USING (session_no)
-          GROUP BY s.session_key",
-    )?;
-    let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
-}
-
 /// What an append needs from one session's rows.
 pub(crate) struct AppendState {
     /// Every stored hash in `block_no` order, or why the list will not serve:
@@ -239,6 +215,7 @@ pub(crate) struct AppendState {
     /// Every row's bytes in `block_no` order, only when asked for.
     pub every_row: Option<Vec<(i64, Vec<u8>)>>,
     /// Rows whose bytes were fetched.
+    #[cfg(feature = "testkit")]
     pub rows_read: usize,
 }
 
@@ -249,6 +226,7 @@ impl AppendState {
             hashes: Ok(Vec::new()),
             tail: None,
             every_row: None,
+            #[cfg(feature = "testkit")]
             rows_read: 0,
         }
     }
@@ -286,11 +264,13 @@ pub(crate) fn append_state(
                 .find(|(no, _, _)| *no == n)
                 .map(|(_, bytes, _)| bytes.clone())
         });
+        #[cfg(feature = "testkit")]
         let rows_read = rows.len();
         return Ok(AppendState {
             hashes,
             tail,
             every_row: Some(rows.into_iter().map(|(no, bytes, _)| (no, bytes)).collect()),
+            #[cfg(feature = "testkit")]
             rows_read,
         });
     }
@@ -313,6 +293,7 @@ pub(crate) fn append_state(
     };
     Ok(AppendState {
         hashes,
+        #[cfg(feature = "testkit")]
         rows_read: usize::from(tail.is_some()),
         tail,
         every_row: None,
@@ -429,6 +410,70 @@ pub mod block_reads {
 
     #[inline(always)]
     pub(super) fn record(_conn: &Connection, _session_no: i64) {}
+}
+
+/// What [`ranges`] read, per database file: one entry per call that reads.
+///
+/// Keyed by database file like [`block_reads`], because the tests in one binary
+/// run in parallel against stores that all number their sessions from 0. The
+/// log is never cleared: a test takes its own database's totals before and
+/// after the call it measures.
+#[cfg(feature = "testkit")]
+pub mod read_log {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use rusqlite::Connection;
+
+    static LOG: Mutex<Vec<(PathBuf, Totals)>> = Mutex::new(Vec::new());
+
+    /// Block rows fetched and blocks decompressed.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Totals {
+        pub block_rows: usize,
+        pub blocks_decompressed: usize,
+    }
+
+    impl Totals {
+        /// What was read after `earlier` was taken.
+        pub fn since(self, earlier: Totals) -> Totals {
+            Totals {
+                block_rows: self.block_rows - earlier.block_rows,
+                blocks_decompressed: self.blocks_decompressed - earlier.blocks_decompressed,
+            }
+        }
+    }
+
+    fn log() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Totals)>> {
+        // A test that panicked while holding the lock must not fail every
+        // test after it.
+        LOG.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn db_of(conn: &Connection) -> PathBuf {
+        let path = conn.path().map(PathBuf::from).unwrap_or_default();
+        path.canonicalize().unwrap_or(path)
+    }
+
+    pub(super) fn record(conn: &Connection, block_rows: usize, blocks_decompressed: usize) {
+        let totals = Totals {
+            block_rows,
+            blocks_decompressed,
+        };
+        log().push((db_of(conn), totals));
+    }
+
+    /// Everything read so far through connections on `conn`'s database file.
+    pub fn totals(conn: &Connection) -> Totals {
+        let db = db_of(conn);
+        log()
+            .iter()
+            .filter(|(path, _)| *path == db)
+            .fold(Totals::default(), |sum, (_, t)| Totals {
+                block_rows: sum.block_rows + t.block_rows,
+                blocks_decompressed: sum.blocks_decompressed + t.blocks_decompressed,
+            })
+    }
 }
 
 /// Hashes numbered `0..n` with no gap, each 32 bytes.

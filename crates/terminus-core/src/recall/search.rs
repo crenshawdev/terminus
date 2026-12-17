@@ -262,7 +262,7 @@ pub struct Hit {
     /// wrote, such as a tool result, `Some(true)` for one a person typed, and
     /// `None` where nothing derived it. Carried so the injection paths can drop
     /// tool results without a second query (see
-    /// [`crate::inject::prompt::quotable`]).
+    /// `prompt::select`).
     pub is_typed: Option<bool>,
 }
 
@@ -275,9 +275,6 @@ pub struct Hit {
 pub struct Response {
     pub hits: Vec<Hit>,
     pub reason: Option<Reason>,
-    /// Block rows the excerpts fetched and blocks they decompressed. An
-    /// instrument, not an answer: see [`crate::recall::excerpt::Reads`].
-    pub reads: excerpt::Reads,
 }
 
 /// The projection and the ordering, with the one place the bm25 sign is fixed.
@@ -289,9 +286,9 @@ pub struct Response {
 /// passes.
 ///
 /// The join to `session_meta` is a LEFT join on purpose. An inner join would
-/// drop every turn of a session that has no meta row, which is the damage
-/// `config::visible::sessions` deliberately keeps visible: a session archived
-/// without meta is a bug to see, not a bug to hide.
+/// drop every turn of a session that has no meta row, which is damage the
+/// listings keep visible too: a session archived without meta is a bug to see,
+/// not a bug to hide.
 const HEAD: &str = "
     SELECT t.id,
            t.session_key,
@@ -349,7 +346,6 @@ pub fn run(conn: &Connection, config: &Config, request: &Request) -> Result<Resp
         return Ok(Response {
             hits: Vec::new(),
             reason: Some(reason.clone()),
-            reads: excerpt::Reads::default(),
         });
     }
 
@@ -404,19 +400,13 @@ pub fn run(conn: &Connection, config: &Config, request: &Request) -> Result<Resp
     // After the truncation, never before: an excerpt costs a whole decompressed
     // session and the candidate pool is four times what the caller asked for.
     // And not at all when the caller said so - see [`Request::excerpts`].
-    let reads = if request.excerpts {
+    if request.excerpts {
         // The knob is read HERE, at the entry point that already holds the
         // config, and travels down as a value.
-        excerpt::attach(conn, &request.query, &mut hits, &Redaction::of(config))?
-    } else {
-        excerpt::Reads::default()
-    };
+        excerpt::attach(conn, &request.query, &mut hits, &Redaction::of(config))?;
+    }
 
-    Ok(Response {
-        hits,
-        reason: None,
-        reads,
-    })
+    Ok(Response { hits, reason: None })
 }
 
 /// The fts5 expression one request asks for, or `None` when it asks nothing.

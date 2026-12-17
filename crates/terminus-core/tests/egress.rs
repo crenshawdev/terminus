@@ -188,9 +188,10 @@ const REDACTION_FIXTURE: &str = "session-redaction.jsonl";
 /// and fourth rows, kept as their own rows because nothing caught them until
 /// 2026-08-30.
 ///
-/// A keyed row's value is taken in the window by the keyed-value step on the
-/// parsed record and in a `recall_get` body by rule 4, so taking out either one
-/// fails that row on one surface.
+/// A keyed row's value is taken in the window by the projection, under the
+/// policy `Redaction` hands it with the knob on, and in a `recall_get` body by
+/// rule 4, so taking out either one fails that row on one surface. Both are rule
+/// 4's test, and the index is built from plain `project`.
 #[cfg(feature = "testkit")]
 const PLANTED: &[(&str, &str, &str, &str)] = &[
     (

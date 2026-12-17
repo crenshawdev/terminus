@@ -111,7 +111,9 @@ impl std::fmt::Display for Reason {
 }
 
 /// A scope resolved against what the archive actually holds.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// No `Default`: an empty one would filter nothing, so only [`resolve`] builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scoped {
     project: Option<String>,
     excluded_projects: Vec<String>,
@@ -124,28 +126,6 @@ impl Scoped {
     /// when every project is in scope.
     pub fn project(&self) -> Option<&str> {
         self.project.as_deref()
-    }
-
-    /// May a turn whose session carries these two keys be served?
-    ///
-    /// No when this scope names a project and the turn's is not exactly that
-    /// one, an absent project included. No when either key is exactly one the
-    /// exclusion lists hold. The same rule [`Scoped::push_filter`] writes in
-    /// SQL, for the reads that take a turn id rather than a query.
-    ///
-    /// A caller answers a no as `NoSuchTurn` and names no path. Turn ids are
-    /// densely enumerable (`session_no << 24 | turn_seq`), so a reason of its
-    /// own would confirm the id exists, and one naming the project would say
-    /// what an excluded project is called.
-    pub(crate) fn admits(&self, project: Option<&str>, pre_worktree: Option<&str>) -> bool {
-        if self.project.is_some() && project != self.project() {
-            return false;
-        }
-        let hidden = |key: Option<&str>, excluded: &[String]| {
-            key.is_some_and(|k| excluded.iter().any(|e| e == k))
-        };
-        !hidden(project, &self.excluded_projects)
-            && !hidden(pre_worktree, &self.excluded_pre_worktree)
     }
 
     /// Restrict a query over `session_meta m` to this scope: its project when
@@ -202,8 +182,10 @@ impl Scoped {
 
     fn nothing(reason: Reason) -> Scoped {
         Scoped {
+            project: None,
+            excluded_projects: Vec::new(),
+            excluded_pre_worktree: Vec::new(),
             reason: Some(reason),
-            ..Scoped::default()
         }
     }
 }

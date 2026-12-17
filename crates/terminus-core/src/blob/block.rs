@@ -304,11 +304,13 @@ impl BlockReader {
         Ok(out)
     }
 
-    /// Blocks decompressed since [`Self::reset_block_counter`] or creation.
+    /// Blocks decompressed since the reader was made, or since the last reset in
+    /// a testkit build.
     pub fn blocks_decompressed(&self) -> usize {
         self.blocks_decompressed.get()
     }
 
+    #[cfg(feature = "testkit")]
     pub fn reset_block_counter(&self) {
         self.blocks_decompressed.set(0);
     }

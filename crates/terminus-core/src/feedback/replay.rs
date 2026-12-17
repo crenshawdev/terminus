@@ -8,7 +8,7 @@
 //! testable against history rather than shipped on a hunch.
 //!
 //! **Bounded to the index as it stood.** Each decision's search is
-//! capped by [`Request::before_turn_id`] derived from the watermark the prompt
+//! capped by [`crate::recall::search::Request::before_turn_id`] derived from the watermark the prompt
 //! recorded, so a turn archived after the prompt was submitted can never be
 //! offered to it. Without that, every replay would certify on hindsight: the
 //! turns that answer a question tend to be written after it is asked.
@@ -40,8 +40,8 @@
 //! under the pool, and it replays through the ordinary ranked window.
 //!
 //! **A tool result is never credited.** The live arm drops every turn
-//! the harness wrote before the cap, through `prompt::quotable`, and so does
-//! this.
+//! the harness wrote before the cap, and so does this, because both choose
+//! through `prompt::select`.
 
 use std::collections::BTreeSet;
 
@@ -51,8 +51,6 @@ use super::label;
 use crate::config::Config;
 use crate::error::Result;
 use crate::inject::prompt::{self, Thresholds};
-use crate::recall::search::{self, Request};
-use crate::recall::Scope;
 use crate::store::{schema, Store};
 
 /// One label's count before and after.
@@ -237,13 +235,11 @@ fn recomputed(
 /// The turns this decision's prompt would be given today, under `thresholds`,
 /// beside the spellings it would ask about.
 ///
-/// The same steps the live arm takes, through the same functions
-/// (`prompt::candidates`, `prompt::query_of`, `prompt::eligible`,
-/// `prompt::quotable`, `prompt::within`, `prompt::capped`,
-/// `prompt::frame_fits`) and with the same
-/// request shape - candidates, the scope of the stored `cwd`, excerpts off, and
-/// the compacted window for a decision made under the pool. A second implementation of any of
-/// them would make the diff a measurement of the replay engine.
+/// Chosen by `prompt::select`, the function the live arm chooses with, and
+/// searched the way the arm searches: the candidates, the scope of the stored
+/// `cwd`, excerpts off, and the compacted window for a decision made under the
+/// pool. A second implementation of any step would make the diff a measurement
+/// of the replay engine.
 fn would_inject(
     conn: &Connection,
     config: &Config,
@@ -268,30 +264,24 @@ fn would_inject(
         return Ok((spellings, Vec::new()));
     }
 
-    let request = Request::new(
-        prompt::query_of(&decision.prompt, Some(cwd)),
-        Scope::Directory(cwd.into()),
-    )
-    .limit(if decision.dropped.is_some() {
-        thresholds.compacted_ranked
-    } else {
-        thresholds.ranked
-    })
-    .candidates(candidates)
-    .excerpts(false)
-    .before_turn_id(bound(decision.watermark_session_no));
-
-    let hits = search::run(conn, config, &request)?.hits;
-    let admitted = prompt::eligible(hits, thresholds);
-    // Tool results dropped in the live arm's place: after the threshold,
-    // before the pool and the cap.
-    let quoted = prompt::quotable(admitted);
-    // After the threshold, as the live arm filters: see `prompt::within`.
-    let pooled = prompt::within(quoted, decision.dropped.as_ref());
-    let injected = prompt::capped(pooled, &decision.refused, thresholds.max_turns)
-        .iter()
-        .map(|hit| hit.turn_id)
-        .collect();
+    // A `?`, unlike the hook: a search that failed and was scored as silence
+    // would show up as label movement, which reads as a finding about the
+    // thresholds. A replay returns the error.
+    let injected = prompt::select(
+        conn,
+        config,
+        &decision.prompt,
+        cwd,
+        candidates,
+        thresholds,
+        decision.dropped.as_ref(),
+        bound(decision.watermark_session_no),
+        |hit| decision.refused.contains(&hit.turn_id),
+    )?
+    .hits
+    .iter()
+    .map(|hit| hit.turn_id)
+    .collect();
     Ok((spellings, injected))
 }
 

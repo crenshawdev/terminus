@@ -555,6 +555,38 @@ fn an_excluded_project_is_in_neither_archive_total() {
     );
 }
 
+/// Excluding `/` is "read nothing": a session with no project and one with no
+/// meta row are not counted either, though the file's own footprint still is.
+#[test]
+fn excluding_the_root_counts_nothing_even_for_sessions_no_project_names() {
+    let (bench, keys) = stocked();
+    {
+        let conn = bench.conn();
+        conn.execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM session_meta WHERE session_key = ?1",
+            [key_of(&keys[1])],
+        )
+        .unwrap();
+    }
+    bench.config("exclude = [\"/\"]\n");
+
+    let out = bench.run(&["usage", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let value = document(&out);
+    let data = &value["data"];
+
+    assert_eq!(data["sessions"], 0, "{value}");
+    assert_eq!(data["archive_bytes"], 0, "{value}");
+    assert_eq!(data["by_project"], serde_json::json!([]), "{value}");
+    assert_eq!(data["by_month"], serde_json::json!([]), "{value}");
+    assert!(data["file_bytes"].as_i64().unwrap() > 0, "{value}");
+}
+
 /// A machine that has never ingested: an answer, exit 0, and no store created
 /// by the asking.
 #[test]
@@ -773,6 +805,36 @@ fn an_excluded_project_is_in_neither_the_manifest_nor_the_directory() {
     );
 }
 
+/// Excluding `/` is "read nothing": the manifest and no session file, though
+/// the store holds a session with no project and one with no meta row.
+#[test]
+fn excluding_the_root_exports_a_manifest_and_no_session() {
+    let (bench, keys) = stocked();
+    {
+        let conn = bench.conn();
+        conn.execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM session_meta WHERE session_key = ?1",
+            [key_of(&keys[1])],
+        )
+        .unwrap();
+    }
+    bench.config("exclude = [\"/\"]\n");
+    let dest = bench.root.join("export");
+
+    let out = bench.run(&["export", dest.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(document(&out)["data"]["sessions"], 0);
+
+    let doc = manifest(&dest);
+    assert_eq!(doc["files"], serde_json::json!([]), "{doc}");
+    assert_eq!(exported_files(&dest), Vec::<String>::new());
+}
+
 /// A destination that already holds something is refused, and nothing in it
 /// moves.
 ///
@@ -972,6 +1034,62 @@ fn export_stdout_streams_only_the_keys_on_stdin() {
     assert!(
         err.contains(&format!("{}: not found", key_of(&keys[1]))),
         "{err}"
+    );
+}
+
+/// No keys is every visible session, and the predicate is in that path too.
+#[test]
+fn export_stdout_with_no_keys_leaves_out_an_excluded_project() {
+    let (bench, keys) = stocked();
+    const HIDDEN: &str = "/data/projects/excluded-from-export";
+    bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = ?2 WHERE session_key = ?1",
+            rusqlite::params![key_of(&keys[3]), HIDDEN],
+        )
+        .unwrap();
+    bench.config(&format!("exclude = [\"{HIDDEN}\"]\n"));
+
+    let out = bench.run_with_stdin(&["export", "--stdout"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let sessions = streamed(&out);
+    assert_eq!(sessions.len(), (SESSIONS - 1) as usize);
+    assert!(
+        !sessions
+            .iter()
+            .any(|(h, _)| h["session_key"] == key_of(&keys[3]).as_str()),
+        "the excluded session was streamed"
+    );
+}
+
+/// Excluding `/` is "read nothing": no header at all, and a key asked for by
+/// name reads as one that is not there.
+#[test]
+fn excluding_the_root_streams_nothing_and_answers_a_key_not_found() {
+    let (bench, keys) = stocked();
+    bench
+        .conn()
+        .execute(
+            "UPDATE session_meta SET project = NULL WHERE session_key = ?1",
+            [key_of(&keys[0])],
+        )
+        .unwrap();
+    bench.config("exclude = [\"/\"]\n");
+
+    let out = bench.run_with_stdin(&["export", "--stdout"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "a session was streamed under /");
+
+    let key = key_of(&keys[0]);
+    let out = bench.run_with_stdin(&["export", "--stdout"], &format!("{key}\n"));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "a session was streamed under /");
+    assert!(
+        stderr(&out).contains(&format!("{key}: not found")),
+        "{}",
+        stderr(&out)
     );
 }
 

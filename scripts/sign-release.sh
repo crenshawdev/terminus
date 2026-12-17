@@ -27,9 +27,9 @@ fail() {
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sum=$(sha256sum) || fail 'cannot compute SHA-256'
+        sum=$(LC_ALL=C sha256sum) || fail 'cannot compute SHA-256'
     else
-        sum=$(shasum -a 256) || fail 'cannot compute SHA-256 with shasum -a 256'
+        sum=$(LC_ALL=C shasum -a 256) || fail 'cannot compute SHA-256 with shasum -a 256'
     fi
     printf '%s\n' "${sum%% *}"
 }

@@ -97,8 +97,6 @@ pub const META_LAST_SNAPSHOT: &str = "last_snapshot_at";
 pub struct Snapshotted {
     /// Where the copy landed, when the interval had elapsed and it worked.
     pub taken: Option<PathBuf>,
-    /// Older snapshots the prune removed.
-    pub pruned: usize,
     /// Whatever could not be done, said rather than raised. These reach stderr
     /// and not `runs.error`: this step runs AFTER that row commits.
     pub notes: Vec<String>,
@@ -106,6 +104,7 @@ pub struct Snapshotted {
 
 impl Summary {
     /// Files walked that did not commit and did not fail: nothing new to read.
+    #[cfg(feature = "testkit")]
     pub fn files_unchanged(&self) -> usize {
         self.files_walked - self.files_committed - self.failures.len()
     }
@@ -254,14 +253,12 @@ fn roll(data_dir: &Path, config: &Config, now: i64) -> Snapshotted {
         }
     }
 
-    match crate::store::snapshot::prune(
+    if let Err(e) = crate::store::snapshot::prune(
         &data_dir.join(crate::store::snapshot::DIR_NAME),
         config.snapshots_kept(),
     ) {
-        Ok(pruned) => out.pruned = pruned,
-        Err(e) => out
-            .notes
-            .push(format!("older snapshots could not be pruned: {e}")),
+        out.notes
+            .push(format!("older snapshots could not be pruned: {e}"));
     }
 
     // Last, and only after a copy actually landed: a stamp written ahead of a

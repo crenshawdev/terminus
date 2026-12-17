@@ -884,3 +884,66 @@ fn a_compaction_whose_boundary_is_not_committed_yet_keeps_the_debt() {
     assert!(!names(&after, compacted.preserved), "{after}");
     assert_eq!(bench.state(SESSION)["compaction_owed"], Value::Bool(false));
 }
+
+/// A prompt whose search fails injects nothing, exits 0, and still saves the
+/// session state: the compaction flag was spent before the search ran, and
+/// losing that write would offer the same compaction's turns again.
+///
+/// `turns_fts` is dropped under the ingest lock. Every hook starts a detached
+/// ingest, and a pass that opened the store would create the table again,
+/// empty, and turn the failed search into one that finds nothing. Holding the
+/// lock until the hook has returned keeps the breakage in place, and the
+/// check after it shows the search could only have failed.
+#[test]
+fn a_prompt_whose_search_fails_is_silent_and_still_saves_the_spent_flag() {
+    use std::time::{Duration, Instant};
+    use terminus_core::ingest::{self, Attempt};
+
+    const SESSION: &str = "ffffffff-1111-4000-8000-000000000001";
+
+    let bench = bench();
+    bench.ingest_fixture();
+    let compacted = bench.compacted();
+    let asked = format!("what happened to {SYMBOL} in {GADGET}");
+
+    injected(&bench.session_start(SESSION, "compact"), "SessionStart");
+    assert_eq!(bench.state(SESSION)["compaction_owed"], Value::Bool(true));
+
+    // The pass the SessionStart hook started may still be running.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lock = loop {
+        match ingest::lock::try_acquire(&bench.data_dir).unwrap() {
+            Attempt::Acquired(lock) => break lock,
+            Attempt::Held if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Attempt::Held => panic!("the ingest the SessionStart started never finished"),
+        }
+    };
+
+    bench.store().execute_batch("DROP TABLE turns_fts").unwrap();
+    silent(
+        &bench.prompt(SESSION, &compacted.path, &asked),
+        "a prompt whose search failed",
+    );
+
+    let missing: i64 = rusqlite::Connection::open_with_flags(
+        bench.data_dir.join(terminus_core::store::DB_FILE_NAME),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'turns_fts'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(missing, 0, "the search table was rebuilt under the lock");
+    drop(lock);
+
+    assert_eq!(
+        bench.state(SESSION)["compaction_owed"],
+        Value::Bool(false),
+        "the arm returned before it saved the state it had changed"
+    );
+}

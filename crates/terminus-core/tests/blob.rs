@@ -50,6 +50,7 @@ fn textish(len: usize) -> Vec<u8> {
 
 /// How many distinct 64 KB windows a range touches. The independent
 /// calculation the reader's counter is checked against.
+#[cfg(feature = "testkit")]
 fn windows_touched(offset: usize, len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -102,6 +103,7 @@ fn reading_the_whole_stream_decompresses_every_block() {
     assert_eq!(reader.blocks_decompressed(), 4);
 }
 
+#[cfg(feature = "testkit")]
 #[test]
 fn ranges_straddling_every_block_boundary_read_correctly() {
     let (data, written, reader) = rows_of(200 * 1024);
@@ -442,6 +444,7 @@ fn a_tampered_tail_is_refused() {
     );
 }
 
+#[cfg(feature = "testkit")]
 #[test]
 fn a_range_decompresses_exactly_the_blocks_it_touches() {
     let mut rng = Rng(seed("a_range_decompresses_exactly_the_blocks_it_touches"));

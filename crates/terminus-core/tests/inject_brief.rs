@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use terminus_core::config::Config;
 use terminus_core::ingest;
 use terminus_core::inject::{self, brief, Payload};
+use terminus_core::store::archive::read_log;
+use terminus_core::store::DB_FILE_NAME;
 
 struct Bench {
     _dir: tempfile::TempDir,
@@ -224,8 +226,9 @@ impl Bench {
 
 impl Bench {
     /// What the brief a `SessionStart` in one project would carry read from
-    /// the archive, at the default config.
-    fn brief_reads(&self, project: &str) -> terminus_core::recall::Reads {
+    /// the archive, at the default config: how far the read log's totals for
+    /// this store moved across the render.
+    fn brief_reads(&self, project: &str) -> read_log::Totals {
         let cwd = self.project(project);
         let payload = Payload {
             session_id: Some("0e5e6a1e-9f2b-4c7a-8d31-6b4f2a9c1d55"),
@@ -234,8 +237,11 @@ impl Bench {
             prompt: None,
             source: Some("startup"),
         };
-        brief::session_start_reads(&self.data_dir, &Config::default(), &payload)
-            .expect("a brief renders")
+        let conn = rusqlite::Connection::open(self.data_dir.join(DB_FILE_NAME)).unwrap();
+        let before = read_log::totals(&conn);
+        brief::session_start_page_reads(&self.data_dir, &Config::default(), &payload)
+            .expect("a brief renders");
+        read_log::totals(&conn).since(before)
     }
 
     /// The store's turn ids for one session file, in `turn_seq` order, and how
@@ -2207,8 +2213,9 @@ fn a_store_whose_summary_is_not_marked_filled_renders_no_brief() {
             source: Some("startup"),
         };
         assert!(
-            brief::session_start_reads(&bench.data_dir, &Config::default(), &payload).is_none(),
-            "{shape}: the reads path renders where the hook would not"
+            brief::session_start_page_reads(&bench.data_dir, &Config::default(), &payload)
+                .is_none(),
+            "{shape}: the render seam renders where the hook would not"
         );
 
         let session = format!("99999999-0000-4000-8000-{n:012}");
@@ -2696,4 +2703,17 @@ fn the_pages_the_brief_reads_do_not_follow_the_size_of_the_store() {
         unindexed > small_pages + PAGE_ALLOWANCE,
         "without its indexes the large store reads {unindexed} pages"
     );
+}
+
+/// With the filesystem root excluded no brief renders, though the project has
+/// archived sessions and renders one under the default config.
+#[test]
+fn no_brief_renders_with_the_root_excluded() {
+    let bench = bench();
+    bench.archive(&EARLY);
+    bench.archive(&LATE);
+    assert!(bench.brief(LATE.project).is_some(), "the control");
+
+    let config = Config::from_parts(Vec::new(), vec!["/".to_owned()]);
+    assert_eq!(bench.brief_with(LATE.project, &config), None);
 }

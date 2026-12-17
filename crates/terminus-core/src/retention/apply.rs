@@ -48,6 +48,7 @@ pub struct Applied {
 
 impl Applied {
     /// Did this step do anything, or find anything worth saying?
+    #[cfg(feature = "testkit")]
     pub fn is_silent(&self) -> bool {
         self.evicted.is_empty()
             && self.deleted.is_empty()

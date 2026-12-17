@@ -63,6 +63,7 @@ fn a_cwd_inside_a_repository_resolves_to_its_toplevel() {
 
 /// The 52% case: the directory is gone. The key is the `cwd` string itself, and
 /// never `None` - a null project drops the session out of every read path.
+#[cfg(feature = "testkit")]
 #[test]
 fn a_cwd_that_does_not_exist_resolves_to_itself() {
     let mut resolver = Resolver::new();
@@ -90,6 +91,7 @@ fn an_existing_non_repository_directory_resolves_to_itself() {
 /// Memoization, measured rather than argued: 1,253 real transcripts carry 63
 /// distinct `cwd` values, so an unmemoized resolver shells out a thousand times
 /// for answers it already has.
+#[cfg(feature = "testkit")]
 #[test]
 fn resolving_the_same_cwd_twice_runs_git_at_most_once() {
     let dir = tempdir();

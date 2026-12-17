@@ -27,8 +27,7 @@ use rusqlite::Connection;
 use crate::config::Config;
 use crate::error::Result;
 use crate::observe::egress::Redaction;
-use crate::recall::excerpt::Reads;
-use crate::recall::scope::{self, Reason, Scope};
+use crate::recall::scope::{self, Reason, Scope, Scoped};
 use crate::store::archive;
 
 /// One requested turn, as the archive holds it.
@@ -86,8 +85,6 @@ pub struct Fetched {
     /// Set when the whole request could return nothing, whatever the ids were -
     /// the scope itself is empty or excluded.
     pub reason: Option<Reason>,
-    /// Block rows this request fetched and blocks it decompressed.
-    pub reads: Reads,
 }
 
 /// Read the verbatim record behind each id.
@@ -130,7 +127,7 @@ pub fn records(conn: &Connection, config: &Config, scope: &Scope, ids: &[i64]) -
         return Ok(Fetched::default());
     }
 
-    let rows = rows_for(conn, &wanted)?;
+    let rows = rows_for(conn, &scoped, &wanted)?;
 
     let mut fetched = Fetched::default();
     // `(record index, stream_offset, byte_len)` per session, so each covering
@@ -145,19 +142,6 @@ pub fn records(conn: &Connection, config: &Config, scope: &Scope, ids: &[i64]) -
             });
             continue;
         };
-
-        // Out of scope or excluded, the answer is `NoSuchTurn` and it names no
-        // path. Ids are densely enumerable (`session_no << 24 | turn_seq`), so
-        // a reason that named the excluded project - or any reason of its own -
-        // would confirm the id exists and, swept one call at a time, map every
-        // excluded project's name and live id ranges.
-        if !scoped.admits(row.project.as_deref(), row.pre_worktree.as_deref()) {
-            fetched.absent.push(Absent {
-                turn_id: id,
-                reason: Reason::NoSuchTurn { turn_id: id },
-            });
-            continue;
-        }
 
         let index = fetched.records.len();
         fetched.records.push(Record {
@@ -197,7 +181,6 @@ pub fn records(conn: &Connection, config: &Config, scope: &Scope, ids: &[i64]) -
         let Some(read) = archive::ranges(conn, &session_key, &wanted).ok().flatten() else {
             continue;
         };
-        fetched.reads.add(&read);
         // Damage is `terminus verify`'s to report. Here it costs this record
         // its body and leaves every other record of the request intact.
         for ((index, _, _), bytes) in ranges.into_iter().zip(read.bytes) {
@@ -233,24 +216,28 @@ struct Row {
     stream_offset: i64,
     byte_len: i64,
     project: Option<String>,
-    pre_worktree: Option<String>,
     evicted: bool,
 }
 
-/// Every requested id that names a turn, in one statement.
+/// Every requested id that names a turn this scope may see, in one statement.
 ///
 /// A LEFT join to `session_meta` for the same reason `search::run` uses one: a
 /// session archived without a meta row is damage to see, not damage to hide.
-fn rows_for(conn: &Connection, ids: &[i64]) -> Result<BTreeMap<i64, Row>> {
+fn rows_for(conn: &Connection, scoped: &Scoped, ids: &[i64]) -> Result<BTreeMap<i64, Row>> {
     // One JSON array, so the id list is one bound parameter (#108).
     let ids: serde_json::Value = ids.iter().copied().collect();
-    let mut statement = conn.prepare(
+    // A refused turn is a miss, not a reason: ids are dense, so any other answer
+    // confirms the id exists and what the excluded project is called.
+    let mut sql = String::from(
         "SELECT t.id, t.session_key, t.turn_seq, t.record_type, t.tool_name, t.ts,
-                t.stream_offset, t.byte_len, m.project, m.project_pre_worktree, m.is_evicted
+                t.stream_offset, t.byte_len, m.project, m.is_evicted
          FROM turns t LEFT JOIN session_meta m ON m.session_key = t.session_key
-         WHERE t.id IN (SELECT value FROM json_each(?1))",
-    )?;
-    let rows = statement.query_map([ids.to_string()], |row| {
+         WHERE t.id IN (SELECT value FROM json_each(?))",
+    );
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(ids.to_string())];
+    scoped.push_filter(&mut sql, &mut params);
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
         Ok(Row {
             turn_id: row.get(0)?,
             session_key: row.get(1)?,
@@ -261,8 +248,7 @@ fn rows_for(conn: &Connection, ids: &[i64]) -> Result<BTreeMap<i64, Row>> {
             stream_offset: row.get(6)?,
             byte_len: row.get(7)?,
             project: row.get(8)?,
-            pre_worktree: row.get(9)?,
-            evicted: row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            evicted: row.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
         })
     })?;
 

@@ -99,16 +99,14 @@ const DRAIN_DEADLINE: Duration = Duration::from_millis(500);
 /// `testkit::DRAIN_DEADLINE_ENV` when it is set. The hook kill test sets it, so
 /// a slow CI machine cannot let the hook exit before the kill lands. The
 /// shipped binary is built without testkit and reads no variable.
-#[cfg(feature = "testkit")]
 fn drain_deadline() -> Duration {
-    std::env::var(terminus_core::testkit::DRAIN_DEADLINE_ENV)
+    #[cfg(feature = "testkit")]
+    if let Some(ms) = std::env::var(terminus_core::testkit::DRAIN_DEADLINE_ENV)
         .ok()
         .and_then(|ms| ms.parse().ok())
-        .map_or(DRAIN_DEADLINE, Duration::from_millis)
-}
-
-#[cfg(not(feature = "testkit"))]
-fn drain_deadline() -> Duration {
+    {
+        return Duration::from_millis(ms);
+    }
     DRAIN_DEADLINE
 }
 
@@ -129,16 +127,14 @@ const INJECT_DEADLINE: Duration = Duration::from_millis(50);
 /// `testkit::INJECT_DEADLINE_ENV` when it is set. The tests that check what a
 /// hook injects set it, so a slow CI machine cannot fail them on time. The
 /// shipped binary is built without testkit and reads no variable.
-#[cfg(feature = "testkit")]
 fn inject_deadline() -> Duration {
-    std::env::var(terminus_core::testkit::INJECT_DEADLINE_ENV)
+    #[cfg(feature = "testkit")]
+    if let Some(ms) = std::env::var(terminus_core::testkit::INJECT_DEADLINE_ENV)
         .ok()
         .and_then(|ms| ms.parse().ok())
-        .map_or(INJECT_DEADLINE, Duration::from_millis)
-}
-
-#[cfg(not(feature = "testkit"))]
-fn inject_deadline() -> Duration {
+    {
+        return Duration::from_millis(ms);
+    }
     INJECT_DEADLINE
 }
 

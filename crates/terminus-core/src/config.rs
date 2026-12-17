@@ -407,13 +407,6 @@ impl Default for Snapshot {
 /// The resolved config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The file these values came from, when they came from one.
-    ///
-    /// Set by [`Config::load_from`] and by nothing else, because that is the
-    /// one place the path exists: `config_dir()` re-resolved later can name a
-    /// different file than the one that was read, which is exactly wrong under
-    /// `TERMINUS_CONFIG_DIR` and for any caller that named its own directory.
-    source: Option<PathBuf>,
     roots: Vec<PathBuf>,
     exclusions: Vec<String>,
     /// Every spelling the exclusions match: each one as configured, plus the
@@ -437,8 +430,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            // Built in memory, so there is no file for a refusal to name.
-            source: None,
             roots: Vec::new(),
             exclusions: Vec::new(),
             exclusion_spellings: Vec::new(),
@@ -490,12 +481,7 @@ impl Config {
         if file.provider.is_some() {
             return Err(Error::ProviderRemoved { path });
         }
-        let mut config = Config::resolve(file)?;
-        // Whether or not the file was there. An absent file resolves to the
-        // defaults and still records where they would have come from, which is
-        // what `terminus doctor` prints when it says where it looked.
-        config.source = Some(path);
-        Ok(config)
+        Config::resolve(file)
     }
 
     /// A config built from roots and exclusions, every other setting at its
@@ -570,20 +556,6 @@ impl Config {
         // the same off.
         config.redact_recall = file.privacy.redact_recall.unwrap_or(false);
         Ok(config)
-    }
-
-    /// The `terminus.toml` these values were read from.
-    ///
-    /// `None` for a config built in memory - [`Config::from_parts`] and
-    /// [`Config::default`] - and `Some` for every config
-    /// [`Config::load_from`] produced, including one whose file was not there:
-    /// the path is where the values would have come from, not proof that they
-    /// did.
-    ///
-    /// No command reads it today. It stays so a message about this file can
-    /// name the file that was actually read.
-    pub fn source_path(&self) -> Option<&Path> {
-        self.source.as_deref()
     }
 
     /// How many characters the SessionStart resume brief may carry.
@@ -1133,12 +1105,13 @@ fn non_empty_var(name: &str) -> Option<std::ffi::OsString> {
     }
 }
 
-/// The read side of exclusion: the one way a read path lists sessions.
+/// The read side of exclusion.
 ///
-/// **Every future read path is required to go through this module** rather than
-/// querying `session_meta` directly. Search, injection and the MCP tools all
-/// reuse it; a query that reaches past it is how an excluded
-/// project becomes visible again.
+/// Which sessions a reader may see is decided by the predicate
+/// `Scoped::push_filter` writes into the reader's own statement, so a reader
+/// carries the check where it selects rows. This module supplies the project
+/// keys that predicate's exclusion lists are built from, and the counts
+/// `status` prints; `is_excluded` is retention's check, since retention writes.
 ///
 /// The failure this exists to prevent: the incumbent honors exclusion on write
 /// and ignores it on read. Terminus honors
@@ -1155,27 +1128,14 @@ fn non_empty_var(name: &str) -> Option<std::ffi::OsString> {
 /// either path.
 ///
 /// A session whose `project` is null - one real transcript carries no `cwd` at
-/// all - is visible, because nothing can say it is excluded.
+/// all - stays visible under every exclusion but the root, because nothing can
+/// say it is excluded; an exclusion of the root hides every session.
 pub mod visible {
     use rusqlite::Connection;
 
     use super::Config;
     use crate::error::Result;
-
-    /// One session a read path may see.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct Session {
-        /// The transcript's path below its project folder, such as
-        /// `<uuid>.jsonl`, which is what `sessions` is keyed on.
-        pub session_key: String,
-        pub session_no: i64,
-        pub project: Option<String>,
-        pub project_pre_worktree: Option<String>,
-        /// Turn rows this session contributed.
-        pub turns: i64,
-        /// The byte offset ingest will resume from, when one is recorded.
-        pub watermark: Option<i64>,
-    }
+    use crate::recall::scope::{resolve, Scope};
 
     /// What the visible sessions add up to.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1185,45 +1145,6 @@ pub mod visible {
         pub watermarks: i64,
         /// Bytes those watermarks cover.
         pub watermark_bytes: i64,
-    }
-
-    /// Every session the config does not exclude, in ingest order.
-    ///
-    /// A `LEFT JOIN`, so a session archived without a `session_meta` row is
-    /// still listed rather than silently dropped: `terminus verify` is what
-    /// reports that damage, and a read path that hid it would hide the evidence.
-    pub fn sessions(conn: &Connection, config: &Config) -> Result<Vec<Session>> {
-        let mut statement = conn.prepare(
-            "SELECT s.session_key, s.session_no, m.project, m.project_pre_worktree,
-                    (SELECT count(*) FROM turns t WHERE t.session_key = s.session_key),
-                    (SELECT w.byte_offset FROM watermarks w
-                      WHERE w.transcript_path = s.session_key)
-             FROM sessions s LEFT JOIN session_meta m USING (session_key)
-             ORDER BY s.session_no",
-        )?;
-        let rows = statement.query_map([], |r| {
-            Ok(Session {
-                session_key: r.get(0)?,
-                session_no: r.get(1)?,
-                project: r.get(2)?,
-                project_pre_worktree: r.get(3)?,
-                turns: r.get(4)?,
-                watermark: r.get(5)?,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for session in rows {
-            let session = session?;
-            if !is_excluded(
-                config,
-                session.project.as_deref(),
-                session.project_pre_worktree.as_deref(),
-            ) {
-                out.push(session);
-            }
-        }
-        Ok(out)
     }
 
     /// One distinct pair of project keys the archive carries, and what the
@@ -1252,14 +1173,14 @@ pub mod visible {
     /// Every distinct project key the archive carries, and which of them the
     /// config excludes.
     ///
-    /// This is the projection a read path scopes and filters on, and
-    /// [`sessions`] is not. Measured on a synthetic store shaped like the real
-    /// one - 2,000 sessions, 250,000 turns, warm - `sessions()` costs 6.2-6.8
-    /// ms because of its per-session `count(*)` on `turns` plus the watermark
-    /// lookup, against 0.56-0.58 ms for the same join projecting only
-    /// `project`. The injection's whole budget is single-digit milliseconds, so
-    /// a search that paid for a turn count it never reads would spend the
-    /// budget before the FTS query started and the cost would look like search.
+    /// This is the projection a read path scopes and filters on. Measured on a
+    /// synthetic store shaped like the real one - 2,000 sessions, 250,000 turns,
+    /// warm - a listing with a per-session `count(*)` on `turns` plus the
+    /// watermark lookup costs 6.2-6.8 ms, against 0.56-0.58 ms for the same join
+    /// projecting only `project`. The injection's whole budget is single-digit
+    /// milliseconds, so a search that paid for a turn count it never reads would
+    /// spend the budget before the FTS query started and the cost would look
+    /// like search.
     ///
     /// Read off `session_meta` alone. A session with no meta row carries no
     /// project key to scope on, so it contributes no row here - and it stays
@@ -1295,25 +1216,48 @@ pub mod visible {
     }
 
     /// The counts `terminus status` prints, over exactly the visible sessions.
+    ///
+    /// One aggregate statement carrying the scope predicate. Turns are counted
+    /// per session in a scalar subquery and the watermark join is on its primary
+    /// key, so neither multiplies the other's rows.
     pub fn counts(conn: &Connection, config: &Config) -> Result<Counts> {
-        let mut counts = Counts::default();
-        for session in sessions(conn, config)? {
-            counts.sessions += 1;
-            counts.turns += session.turns;
-            if let Some(offset) = session.watermark {
-                counts.watermarks += 1;
-                counts.watermark_bytes += offset;
-            }
+        let scoped = resolve(conn, config, &Scope::Everything)?;
+        if scoped.is_empty() {
+            return Ok(Counts::default());
         }
-        Ok(counts)
+        let mut sql = String::from(
+            "SELECT count(*),
+                    coalesce(sum((SELECT count(*) FROM turns t
+                                   WHERE t.session_key = s.session_key)), 0),
+                    count(w.byte_offset),
+                    coalesce(sum(w.byte_offset), 0)
+             FROM sessions s
+             LEFT JOIN session_meta m ON m.session_key = s.session_key
+             LEFT JOIN watermarks w ON w.transcript_path = s.session_key
+             WHERE 1 = 1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        scoped.push_filter(&mut sql, &mut params);
+        Ok(conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+            Ok(Counts {
+                sessions: r.get(0)?,
+                turns: r.get(1)?,
+                watermarks: r.get(2)?,
+                watermark_bytes: r.get(3)?,
+            })
+        })?)
     }
 
     /// Is a session with these two keys inside an excluded project, under
     /// either of them?
+    ///
+    /// An exclusion of the root excludes every session, keys or none, which is
+    /// the answer the readers' scope gives.
     pub fn is_excluded(config: &Config, project: Option<&str>, pre_worktree: Option<&str>) -> bool {
-        [project, pre_worktree]
-            .into_iter()
-            .flatten()
-            .any(|key| config.excludes_path(std::path::Path::new(key)))
+        config.excludes_everything()
+            || [project, pre_worktree]
+                .into_iter()
+                .flatten()
+                .any(|key| config.excludes_path(std::path::Path::new(key)))
     }
 }

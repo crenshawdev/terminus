@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use terminus_core::config::{self, visible, Config};
 use terminus_core::ingest::pass::{self, PassOutcome};
-use terminus_core::recall::{search, Query, Request, Response, Scope, MAX_RESULTS};
+use terminus_core::recall::{listing, scope, search, Query, Request, Response, Scope, MAX_RESULTS};
 use terminus_core::store::DB_FILE_NAME;
 
 struct Tree {
@@ -69,11 +69,7 @@ impl Tree {
     }
 
     fn visible_keys(&self, exclusions: &[&str]) -> Vec<String> {
-        visible::sessions(&self.conn(), &self.config(exclusions))
-            .unwrap()
-            .into_iter()
-            .map(|s| s.session_key)
-            .collect()
+        self.listed_keys(exclusions, Scope::Everything)
     }
 
     fn counts(&self, exclusions: &[&str]) -> visible::Counts {
@@ -82,10 +78,11 @@ impl Tree {
 
     /// One search over this tree, run the way a read command runs it.
     ///
-    /// The read path this file is about now has two halves - listing sessions
-    /// and searching turns - and both go through `config::visible`.
-    /// A search that honored exclusion by a rule of its own is the drift the
-    /// module note forbids, so the search is asserted here beside the listing.
+    /// The read path this file is about has two halves - listing sessions and
+    /// searching turns - and both carry the scope predicate in their own
+    /// statement. A search that honored exclusion by a rule of its own is the
+    /// drift that predicate exists to prevent, so the search is asserted here
+    /// beside the listing.
     fn found(&self, exclusions: &[&str], scope: Scope, raw: &str) -> Response {
         search::run(
             &self.conn(),
@@ -193,7 +190,7 @@ fn a_worktree_session_is_hidden_under_either_of_its_two_keys() {
 }
 
 /// One real transcript carries no `cwd` at all. Nothing can say it is excluded,
-/// so it stays visible under any exclusion list.
+/// so it stays visible under every exclusion but the root, which hides everything.
 #[test]
 fn a_session_with_a_null_project_stays_visible() {
     let tree = tree();
@@ -214,7 +211,6 @@ fn a_session_with_a_null_project_stays_visible() {
 
     for exclusions in [
         vec!["/data/projects/alpha"],
-        vec!["/"],
         vec!["/data/projects/alpha", "/data/projects/beta"],
     ] {
         assert!(
@@ -222,6 +218,10 @@ fn a_session_with_a_null_project_stays_visible() {
             "a null project was hidden by {exclusions:?}"
         );
     }
+    assert!(
+        tree.visible_keys(&["/"]).is_empty(),
+        "the root excludes every session, the one with no project too"
+    );
 }
 
 /// A session archived without its `session_meta` row is damaged, not excluded:
@@ -361,4 +361,213 @@ fn a_worktree_session_is_hidden_from_search_under_either_key() {
         .found(&[repo_cwd], Scope::Everything, "hi")
         .hits
         .is_empty());
+}
+
+impl Tree {
+    /// The core session listing for `scope` under `exclusions`, resolved the way
+    /// a read command resolves it.
+    fn listed(&self, exclusions: &[&str], scope: Scope) -> Vec<listing::Session> {
+        let conn = self.conn();
+        let config = self.config(exclusions);
+        let scoped = scope::resolve(&conn, &config, &scope).unwrap();
+        listing::sessions(&conn, &scoped).unwrap()
+    }
+
+    fn listed_keys(&self, exclusions: &[&str], scope: Scope) -> Vec<String> {
+        self.listed(exclusions, scope)
+            .into_iter()
+            .map(|s| s.session_key)
+            .collect()
+    }
+
+    /// Drop a session's `session_meta` row, the damage `terminus verify` reports.
+    fn lose_meta(&self, path: &Path) {
+        self.conn()
+            .execute(
+                "DELETE FROM session_meta WHERE session_key = ?1",
+                [key(path)],
+            )
+            .unwrap();
+    }
+}
+
+/// At `*` with nothing excluded the listing is every session in ingest order,
+/// each with the turn count and watermark the store holds for it.
+#[test]
+fn the_core_listing_returns_every_session_in_ingest_order_with_its_counts() {
+    let tree = tree();
+    let paths: Vec<PathBuf> = (1..=3)
+        .map(|n| tree.transcript(n, &format!("/data/projects/p{n}")))
+        .collect();
+    assert_eq!(tree.ingest_everything().files_committed, 3);
+
+    let listed = tree.listed(&[], Scope::Everything);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.session_key.clone())
+            .collect::<Vec<_>>(),
+        paths.iter().map(|p| key(p)).collect::<Vec<_>>()
+    );
+    for (session, path) in listed.iter().zip(&paths) {
+        assert_eq!(session.turns, 1, "one record, one turn");
+        assert_eq!(
+            session.watermark,
+            Some(std::fs::metadata(path).unwrap().len() as i64),
+            "ingest resumes at the end of the file it read"
+        );
+    }
+}
+
+/// A project excluded after ingest is absent, and a worktree session is absent
+/// under either of its keys while its sibling stays.
+#[test]
+fn the_core_listing_drops_an_excluded_project_under_either_key() {
+    let tree = tree();
+    let repo_cwd = "/data/projects/beta";
+    let worktree_cwd = "/data/projects/beta/.claude/worktrees/wt-a";
+    let alpha = tree.transcript(1, "/data/projects/alpha");
+    let plain = tree.transcript(2, repo_cwd);
+    let forked = tree.transcript(3, worktree_cwd);
+    assert_eq!(tree.ingest_everything().files_committed, 3);
+
+    assert_eq!(
+        tree.listed_keys(&["/data/projects/alpha"], Scope::Everything),
+        vec![key(&plain), key(&forked)]
+    );
+    assert_eq!(
+        tree.listed_keys(&[worktree_cwd], Scope::Everything),
+        vec![key(&alpha), key(&plain)]
+    );
+    assert_eq!(
+        tree.listed_keys(&[repo_cwd], Scope::Everything),
+        vec![key(&alpha)]
+    );
+}
+
+/// Under a named project only its sessions come back. A session whose meta row
+/// is gone is listed at `*` and absent under the name, though the archive still
+/// holds another session of that project.
+#[test]
+fn the_core_listing_under_a_name_keeps_that_project_and_refuses_a_session_with_no_meta() {
+    let tree = tree();
+    let kept = tree.transcript(1, "/data/projects/alpha");
+    let orphan = tree.transcript(2, "/data/projects/alpha");
+    let other = tree.transcript(3, "/data/projects/beta");
+    assert_eq!(tree.ingest_everything().files_committed, 3);
+    tree.lose_meta(&orphan);
+
+    assert_eq!(
+        tree.listed_keys(&[], Scope::parse("/data/projects/alpha")),
+        vec![key(&kept)]
+    );
+    assert_eq!(
+        tree.listed_keys(&[], Scope::Everything),
+        vec![key(&kept), key(&orphan), key(&other)]
+    );
+}
+
+/// With `/` excluded nothing comes back, though the store holds a session with
+/// no project and one with no meta row.
+#[test]
+fn the_core_listing_with_the_root_excluded_returns_nothing() {
+    let tree = tree();
+    tree.write(1, "-no-cwd-anywhere", &record(1, None));
+    let orphan = tree.transcript(2, "/data/projects/alpha");
+    tree.transcript(3, "/data/projects/beta");
+    assert_eq!(tree.ingest_everything().files_committed, 3);
+    tree.lose_meta(&orphan);
+    assert_eq!(tree.listed(&[], Scope::Everything).len(), 3, "the control");
+
+    assert!(tree.listed(&["/"], Scope::Everything).is_empty());
+}
+
+/// The evicted flag and the two turn times come back by value, in their own
+/// fields.
+#[test]
+fn the_core_listing_carries_the_evicted_flag_and_the_first_and_last_turn_times() {
+    let tree = tree();
+    let evicted = tree.transcript(1, "/data/projects/alpha");
+    let sibling = tree.transcript(2, "/data/projects/alpha");
+    let later = record(3, Some("/data/projects/alpha"))
+        .replace("2026-08-12T10:00:03", "2026-08-12T11:30:00")
+        .replace("0000000003", "00000000ff");
+    let spans = tree.write(
+        3,
+        &config::encode("/data/projects/alpha"),
+        &format!("{}{later}", record(3, Some("/data/projects/alpha"))),
+    );
+    assert_eq!(tree.ingest_everything().files_committed, 3);
+    tree.conn()
+        .execute(
+            "UPDATE session_meta SET is_evicted = 1 WHERE session_key = ?1",
+            [key(&evicted)],
+        )
+        .unwrap();
+
+    let listed = tree.listed(&[], Scope::Everything);
+    let by_path = |path: &Path| listed.iter().find(|s| s.session_key == key(path)).unwrap();
+    assert!(by_path(&evicted).evicted);
+    assert!(!by_path(&sibling).evicted);
+
+    let spans = by_path(&spans);
+    assert_eq!(spans.turns, 2);
+    assert_eq!(
+        spans.first_turn_at.as_deref(),
+        Some("2026-08-12T10:00:03.000Z")
+    );
+    assert_eq!(
+        spans.last_turn_at.as_deref(),
+        Some("2026-08-12T11:30:00.000Z")
+    );
+}
+
+/// With `/` excluded `status`'s counts are zero, though the store holds a session
+/// with no project and one with no meta row. Under any other exclusion both are
+/// counted.
+#[test]
+fn counts_with_the_root_excluded_are_zero_and_other_exclusions_keep_the_unscoped_sessions() {
+    let tree = tree();
+    tree.write(1, "-no-cwd-anywhere", &record(1, None));
+    let orphan = tree.transcript(2, "/data/projects/alpha");
+    assert_eq!(tree.ingest_everything().files_committed, 2);
+    tree.lose_meta(&orphan);
+
+    assert_eq!(tree.counts(&["/"]), visible::Counts::default());
+
+    let kept = tree.counts(&["/data/projects/beta"]);
+    assert_eq!(kept.sessions, 2);
+    assert_eq!(kept.turns, 2);
+    assert_eq!(kept.watermarks, 2);
+}
+
+/// The four numbers are the store's own, over a session of several turns beside a
+/// one-turn session: neither the turn rows nor the watermark rows multiply the
+/// other.
+#[test]
+fn counts_equal_the_store_over_a_session_of_several_turns() {
+    let tree = tree();
+    let cwd = "/data/projects/alpha";
+    let first = record(3, Some(cwd));
+    let second = first
+        .replace("2026-08-12T10:00:03", "2026-08-12T10:05:00")
+        .replace("0000000003", "00000000f1");
+    let third = first
+        .replace("2026-08-12T10:00:03", "2026-08-12T10:10:00")
+        .replace("0000000003", "00000000f2");
+    tree.write(3, &config::encode(cwd), &format!("{first}{second}{third}"));
+    tree.transcript(4, "/data/projects/beta");
+    assert_eq!(tree.ingest_everything().files_committed, 2);
+
+    let conn = tree.conn();
+    let total = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let counts = tree.counts(&[]);
+    assert_eq!(counts.sessions, total("SELECT count(*) FROM sessions"));
+    assert_eq!(counts.turns, total("SELECT count(*) FROM turns"));
+    assert_eq!(counts.turns, 4, "three turns and one");
+    assert_eq!(counts.watermarks, total("SELECT count(*) FROM watermarks"));
+    assert_eq!(
+        counts.watermark_bytes,
+        total("SELECT sum(byte_offset) FROM watermarks")
+    );
 }

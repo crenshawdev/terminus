@@ -87,6 +87,7 @@ pub struct Resolver {
     /// `None` until the first lookup, then the absolute path of `git` or
     /// `Some(None)` for "there is no git on this machine".
     git: Option<Option<PathBuf>>,
+    #[cfg(feature = "testkit")]
     git_invocations: usize,
 }
 
@@ -109,7 +110,9 @@ impl Resolver {
     ///
     /// Exposed because "the same `cwd` resolves twice without running git
     /// twice" is a statement about a number, and a memo asserted from the code
-    /// rather than from a counter is a memo nobody checked.
+    /// rather than from a counter is a memo nobody checked. Counted only in a
+    /// testkit build.
+    #[cfg(feature = "testkit")]
     pub fn git_invocations(&self) -> usize {
         self.git_invocations
     }
@@ -155,7 +158,10 @@ impl Resolver {
             return None;
         }
         let program = self.git_program()?.to_path_buf();
-        self.git_invocations += 1;
+        #[cfg(feature = "testkit")]
+        {
+            self.git_invocations += 1;
+        }
         git_toplevel_in(&program, dir)
     }
 

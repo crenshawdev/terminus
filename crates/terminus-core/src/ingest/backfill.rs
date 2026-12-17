@@ -47,11 +47,10 @@
 //! are applied in discovery order, exactly as the sequential walk applies them,
 //! so the two reach byte-identical stores rather than merely equivalent ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread::ThreadId;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -60,6 +59,38 @@ use crate::ingest::pass::{PassOutcome, Summary};
 use crate::ingest::{claim, Claim, Existing, Prepared, Rows};
 use crate::project::Resolver;
 use crate::store::Store;
+
+/// Which worker threads each store's backfill used, for the tests that prove the
+/// work was spread. Keyed by the database file, since tests run backfills side by side.
+#[cfg(feature = "testkit")]
+mod threads {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    static LOG: Mutex<Vec<(PathBuf, ThreadId)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(db: &Path, thread: ThreadId) {
+        // A test that panicked while holding the lock must not fail every test after it.
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        log.push((db.to_path_buf(), thread));
+    }
+
+    /// How many distinct threads `db` logged. They are forgotten, so a second run is counted alone.
+    pub(super) fn take(db: &Path) -> usize {
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
+        log.retain(|(path, thread)| {
+            if path != db {
+                return true;
+            }
+            seen.insert(*thread);
+            false
+        });
+        seen.len()
+    }
+}
 
 /// Files in flight per worker.
 ///
@@ -79,9 +110,11 @@ pub const QUEUE_PER_WORKER: usize = 2;
 pub struct Report {
     pub outcome: PassOutcome,
     /// Workers asked for.
+    #[cfg(feature = "testkit")]
     pub workers: usize,
     /// Distinct worker threads that actually prepared at least one file. The
     /// evidence that the work was spread, rather than the claim that it was.
+    #[cfg(feature = "testkit")]
     pub threads_used: usize,
 }
 
@@ -102,18 +135,22 @@ pub fn run_with(data_dir: &Path, config: &Config, workers: usize) -> Result<Repo
 
     // The driver takes the lock once for the whole run, before the store is
     // opened, recovers, and writes the one row. A hook that fires during a
-    // backfill loses that race and exits 0, and the thread set stays empty.
+    // backfill loses that race and exits 0, and no thread is logged.
     let mut backfill = Backfill {
         config,
         workers,
         transcripts: Vec::new(),
-        threads: HashSet::new(),
     };
-    let outcome = driver::drive(data_dir, &mut backfill)?;
+    let outcome = driver::drive(data_dir, &mut backfill);
+    // Taken before the `?`, so a failed run does not leave its threads for the next.
+    #[cfg(feature = "testkit")]
+    let threads_used = threads::take(&data_dir.join(crate::store::DB_FILE_NAME));
     Ok(Report {
-        outcome,
+        outcome: outcome?,
+        #[cfg(feature = "testkit")]
         workers,
-        threads_used: backfill.threads.len(),
+        #[cfg(feature = "testkit")]
+        threads_used,
     })
 }
 
@@ -124,8 +161,6 @@ struct Backfill<'a> {
     workers: usize,
     /// What discovery found, filled in the step before the rows are read.
     transcripts: Vec<PathBuf>,
-    /// Distinct worker threads that prepared a file.
-    threads: HashSet<ThreadId>,
 }
 
 impl Walk for Backfill<'_> {
@@ -149,7 +184,6 @@ impl Walk for Backfill<'_> {
             summary,
             &mut projects,
             self.workers,
-            &mut self.threads,
             self.config.capture_mode(),
         )
     }
@@ -195,7 +229,8 @@ struct Done {
     /// Position within the round, so the writer applies files in discovery
     /// order however the workers happened to finish.
     slot: usize,
-    thread: ThreadId,
+    #[cfg(feature = "testkit")]
+    thread: std::thread::ThreadId,
     prepared: Result<Prepared>,
 }
 
@@ -205,7 +240,6 @@ struct Done {
 /// failure is recorded against its path and skipped, because the tree is the
 /// unit of work and one damaged transcript is not a reason to archive none of
 /// it.
-#[allow(clippy::too_many_arguments)]
 fn pipeline(
     store: &mut Store,
     rows: &Rows,
@@ -213,7 +247,6 @@ fn pipeline(
     summary: &mut Summary,
     projects: &mut Resolver,
     workers: usize,
-    threads: &mut HashSet<ThreadId>,
     // Resolved once for the whole run and copied into every worker.
     // `CaptureMode` is `Copy`, so the workers share a value rather than a lock.
     mode: crate::config::CaptureMode,
@@ -265,6 +298,7 @@ fn pipeline(
                     if done
                         .send(Done {
                             slot,
+                            #[cfg(feature = "testkit")]
                             thread: std::thread::current().id(),
                             prepared,
                         })
@@ -284,7 +318,7 @@ fn pipeline(
         let mut outcome = Ok(());
         for batch in transcripts.chunks(round) {
             if let Err(e) = dispatch_round(
-                store, rows, batch, summary, projects, threads, &mut taken, &job_tx, &done_rx,
+                store, rows, batch, summary, projects, &mut taken, &job_tx, &done_rx,
             ) {
                 outcome = Err(e);
                 break;
@@ -306,7 +340,6 @@ fn dispatch_round(
     batch: &[PathBuf],
     summary: &mut Summary,
     projects: &mut Resolver,
-    threads: &mut HashSet<ThreadId>,
     taken: &mut HashMap<String, PathBuf>,
     job_tx: &mpsc::SyncSender<(usize, Job)>,
     done_rx: &mpsc::Receiver<Done>,
@@ -359,7 +392,8 @@ fn dispatch_round(
             // inside `prepare`, which the scope will re-raise when it joins.
             break;
         };
-        threads.insert(done.thread);
+        #[cfg(feature = "testkit")]
+        threads::record(store.path(), done.thread);
         results[done.slot] = Some(done.prepared);
     }
 

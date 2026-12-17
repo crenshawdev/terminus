@@ -21,9 +21,10 @@
 //! manifest that describes some of the files beside it, and overwriting a file
 //! this command did not write is not a thing it may do at all.
 //!
-//! Sessions come from `config::visible::sessions`. Export is a read path and
-//! exclusion binds every read path alike: a project the user excluded is not
-//! written out to a directory they may hand to someone else.
+//! Sessions come from core listing statements that carry the scope predicate.
+//! Export is a read path and exclusion binds every read path alike: a project
+//! the user excluded is not written out to a directory they may hand to someone
+//! else.
 //!
 //! **`--stdout` is the same bytes for a reader that keeps none of them.** A tool
 //! that recomputes something from the archive on every run wants only the
@@ -35,7 +36,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use terminus_core::config::visible;
+use terminus_core::recall::listing;
+use terminus_core::recall::scope::{self, Scope};
 use terminus_core::store::{archive, ARCHIVE_FORMAT, META_ARCHIVE_FORMAT};
 
 use super::json::Document;
@@ -138,30 +140,31 @@ fn stream_out(reader: &Reader) -> Result<(), Failure> {
         errln!("terminus: {line}");
     }
     let conn = reader.store().conn();
-    let visible = visible::sessions(conn, reader.config()).map_err(op)?;
+    let scoped = scope::resolve(conn, reader.config(), &Scope::Everything).map_err(op)?;
     let requested = requested_keys()?;
 
-    let sessions: Vec<&visible::Session> = match requested.is_empty() {
-        true => visible.iter().collect(),
+    let sessions: Vec<listing::Session> = match requested.is_empty() {
+        true => listing::sessions(conn, &scoped).map_err(op)?,
         false => {
-            let by_key: HashMap<&str, &visible::Session> = visible
+            let found = listing::sessions_by_key(conn, &scoped, &requested).map_err(op)?;
+            let by_key: HashMap<&str, &listing::Session> = found
                 .iter()
                 .map(|session| (session.session_key.as_str(), session))
                 .collect();
             requested
                 .iter()
                 .filter_map(|key| {
-                    let found = by_key.get(key.as_str()).copied();
-                    if found.is_none() {
+                    let session = by_key.get(key.as_str()).copied();
+                    if session.is_none() {
                         not_found(key);
                     }
-                    found
+                    session.cloned()
                 })
                 .collect()
         }
     };
 
-    for session in sessions {
+    for session in &sessions {
         let Some(Streamed { header, body }) = read_one(reader, session)? else {
             not_found(&session.session_key);
             continue;
@@ -199,7 +202,7 @@ fn not_found(key: &str) {
 /// One session's header line and bytes, read under one snapshot so the
 /// watermark is the one those bytes were read under. `None` when retention
 /// deleted the session after it was listed.
-fn read_one(reader: &Reader, session: &visible::Session) -> Result<Option<Streamed>, Failure> {
+fn read_one(reader: &Reader, session: &listing::Session) -> Result<Option<Streamed>, Failure> {
     let key = &session.session_key;
     let fail = |e: &dyn std::fmt::Display| Failure::Operational(format!("{key}: {e}"));
     let tx = reader
@@ -286,7 +289,8 @@ fn refuse_if_occupied(destination: &Path) -> Result<(), Failure> {
 
 fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure> {
     let conn = reader.store().conn();
-    let sessions = visible::sessions(conn, reader.config()).map_err(op)?;
+    let scoped = scope::resolve(conn, reader.config(), &Scope::Everything).map_err(op)?;
+    let sessions = listing::sessions(conn, &scoped).map_err(op)?;
 
     // Owner-only, and the leaf alone. An export is a directory of
     // plaintext transcripts, so it is terminus's own output even though the
@@ -310,54 +314,55 @@ fn write_export(reader: &Reader, destination: &Path) -> Result<Written, Failure>
     let mut last: Option<String> = None;
 
     for session in &sessions {
-        let row: (i64, Option<String>, Option<String>, Option<String>) = conn
+        // The flag is read again under the same snapshot as the stream: the
+        // listing was read before the loop, and retention can evict a session
+        // between that read and this one.
+        let key = &session.session_key;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| Failure::Operational(format!("{key}: {e}")))?;
+        let evicted: bool = tx
             .query_row(
-                "SELECT coalesce(m.is_evicted, 0) <> 0, m.session_id,
-                        m.first_turn_at, m.last_turn_at
-                   FROM sessions s LEFT JOIN session_meta m USING (session_key)
-                  WHERE s.session_key = ?1",
-                [&session.session_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT coalesce((SELECT is_evicted FROM session_meta WHERE session_key = ?1), 0) <> 0",
+                [key],
+                |r| r.get(0),
             )
-            .map_err(|e| Failure::Operational(format!("{}: {e}", session.session_key)))?;
-        let (evicted, session_id, session_first, session_last) = row;
+            .map_err(|e| Failure::Operational(format!("{key}: {e}")))?;
 
         // An evicted session has no block rows, on purpose, so there is no
         // stream to read out of it. Its file is written empty rather than
         // skipped: the manifest names it either way, and a missing
         // file would read as an export that lost something.
-        let stream = match evicted != 0 {
+        let stream = match evicted {
             true => Vec::new(),
-            false => archive::stream(conn, &session.session_key)
-                .map_err(|e| Failure::Operational(format!("{}: {e}", session.session_key)))?
+            false => archive::stream(&tx, key)
+                .map_err(|e| Failure::Operational(format!("{key}: {e}")))?
                 .map_err(|e| {
-                    Failure::Operational(format!(
-                        "{} could not be read out of the archive: {e}",
-                        session.session_key
-                    ))
+                    Failure::Operational(format!("{key} could not be read out of the archive: {e}"))
                 })?,
         };
+        drop(tx);
         let name = file_name(session.session_no, &session.session_key);
         write_owner_only(&destination.join(&name), &stream)
             .map_err(|e| Failure::Operational(format!("{name} could not be written: {e}")))?;
 
         written.sessions += 1;
         written.turns += session.turns;
-        written.evicted += i64::from(evicted != 0);
+        written.evicted += i64::from(evicted);
         written.bytes += stream.len() as u64;
         projects.insert(session.project.clone());
-        extend(&mut first, &session_first, |a, b| b < a);
-        extend(&mut last, &session_last, |a, b| b > a);
+        extend(&mut first, &session.first_turn_at, |a, b| b < a);
+        extend(&mut last, &session.last_turn_at, |a, b| b > a);
         files.push(json!({
             "file": name,
             "session_key": session.session_key,
-            "session_id": session_id,
+            "session_id": session.session_id,
             "project": session.project,
             "turns": session.turns,
             "bytes": stream.len(),
-            "evicted": evicted != 0,
-            "first_turn_at": session_first,
-            "last_turn_at": session_last,
+            "evicted": evicted,
+            "first_turn_at": session.first_turn_at,
+            "last_turn_at": session.last_turn_at,
         }));
     }
 
